@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "type": "component",
+  "name": "damail",
+  "path": "/",
+  "hash": "29f20b4780014ce88e603df7853c415d",
+  "rank": 1,
+  "image": {"name": "microstacks/damail@sha256:8a1242b020886e0239c3d37e1d685c762286570ab8e3e4b806969fddf2ba92af"},
+  "command": ["node"],
+  "args": ["dist/index.js"],
+  "env": [
+    {"key": "com.microstacks.block.bind", "value": "true"},
+    {"key": "com.microstacks.require.endpoint", "value": "127.0.0.1:5432"},
+    {"key": "DATABASE_URL", "value": "secret://127.0.0.1:7373/database-url"},
+    {"key": "HOST", "value": "${BIND_ADDRESS}"},
+    {"key": "PUBLIC_URL", "value": "http://127.0.0.1:8787"},
+    {"key": "UPDATE_CHECK", "value": "false"},
+    {"key": "DAMAIL_LOCAL_AI_URL", "value": "http://127.0.0.1:11434/v1"},
+    {"key": "DAMAIL_LOCAL_AI_MODEL", "value": "qwen3.5:2b"}
+  ],
+  "endpoints": [{"port": 8787, "virtual": 80, "protocol": "tcp"}],
+  "volumes": [{"type": "volume", "source": "damail-files", "target": "/data"}],
+  "mode": "relative",
+  "health": {"disabled": true}
+}

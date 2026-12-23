@@ -1,0 +1,170 @@
+diff --git a/Dockerfile b/Dockerfile
+index 8948159..6f524e0 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -25,6 +25,7 @@ ENV NODE_ENV=production \
+     PORT=8787
+ COPY --from=build /src/server/dist ./dist
+ COPY --from=build /src/web/dist ./web
++COPY LICENSE /usr/share/licenses/damail/LICENSE
+ RUN mkdir -p /data && chown node:node /data
+ USER node
+ VOLUME /data
+diff --git a/server/src/index.ts b/server/src/index.ts
+index af1b1ad..c0a27ad 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -6,6 +6,7 @@ import { loadSystemLocale } from './i18n/index.js';
+ import { purgeAuditLogs } from './lib/audit.js';
+ import { purgeExpiredOAuthPayloads } from './oauth/adapter.js';
+ import { loadMcpOAuthSettings } from './oauth/settings.js';
++import { seedLocalAiChannel } from './services/ai.js';
+ import { startFollowUps, stopFollowUps } from './services/followups.js';
+ import { startJobs, stopJobs } from './services/jobs.js';
+ import { backfillListInfo } from './services/subscriptions.js';
+@@ -23,6 +24,7 @@ const app = createApp();
+ 
+ await runMigrations();
+ console.log('[db] 迁移完成');
++await seedLocalAiChannel();
+ await loadSystemLocale();
+ // 系统内置的分类和提示词：以代码为准写进数据库，之后从数据库读
+ await syncBuiltins();
+diff --git a/server/src/services/ai.ts b/server/src/services/ai.ts
+index e8abeb8..58d7593 100644
+--- a/server/src/services/ai.ts
++++ b/server/src/services/ai.ts
+@@ -163,6 +163,25 @@ type LegacyFields = { provider?: AiProvider; baseUrl?: string | null; apiKeyEnc?
+ 
+ let cached: AiSettings | null = null;
+ 
++export async function seedLocalAiChannel() {
++  const baseUrl = process.env.DAMAIL_LOCAL_AI_URL;
++  const model = process.env.DAMAIL_LOCAL_AI_MODEL;
++  if (!baseUrl || !model) return;
++  const local: StoredChannel = {
++    id: 'ollama',
++    name: 'Local Ollama',
++    provider: 'openai',
++    baseUrl,
++    models: [model],
++    modelsSyncedAt: null,
++    concurrency: 1,
++  };
++  await db.insert(settings).values({
++    key: 'ai',
++    value: { ...DEFAULT_SETTINGS, enabled: true, analysisEnabled: false, channels: [local], channelId: local.id, model },
++  }).onConflictDoNothing();
++}
++
+ export async function getAiSettings(): Promise<AiSettings> {
+   if (cached) return cached;
+   const row = await db.query.settings.findFirst({ where: eq(settings.key, 'ai') });
+diff --git a/web/src/i18n/messages/oauthApps.ts b/web/src/i18n/messages/oauthApps.ts
+index 80e6ce6..71d9d32 100644
+--- a/web/src/i18n/messages/oauthApps.ts
++++ b/web/src/i18n/messages/oauthApps.ts
+@@ -6,8 +6,8 @@ const zh = {
+     // {redirect} 处放回调地址
+     steps: [
+       '账户类型选「任何组织目录中的账户和个人 Microsoft 账户」',
+-      '重定向 URI 选「Web」：{redirect}',
+-      '「证书和密码」新建客户端密码，把「值」填到下面',
++      '本机部署请选择「移动和桌面应用程序」，并注册重定向 URI：{redirect}',
++      '公共客户端不需要客户端密码；HTTPS Web 应用仍需要客户端密码',
+       '「API 权限」添加 Graph 委托权限：offline_access、Mail.ReadWrite、Mail.Send、User.Read',
+     ],
+     clientIdLabel: '客户端 ID',
+@@ -21,8 +21,8 @@ const zh = {
+     steps: [
+       '「Google Auth Platform」填好品牌信息，受众选「外部」（Workspace 内部用选「内部」）',
+       '「数据访问」添加范围 https://mail.google.com/',
+-      '「客户端」新建「Web 应用」，重定向 URI 填：{redirect}',
+-      '把客户端 ID 和客户端密钥填到下面',
++      '本机部署请新建「桌面应用」客户端，使用本机重定向 URI：{redirect}',
++      '填写客户端 ID；如果客户端需要密钥，请在下面填写',
+     ],
+     clientIdLabel: '客户端 ID',
+     clientIdHint: undefined as string | undefined,
+@@ -32,7 +32,7 @@ const zh = {
+   clientIdRequired: '请填写 Client ID',
+   clientSecretGoogle: '客户端密钥',
+   clientSecretMicrosoft: '客户端密码',
+-  clientSecretRequired: '请填写客户端密钥',
++  clientSecretOptional: '仅在 OAuth 客户端需要密钥时填写。',
+   proxyHelp: (console: string) => `授权时服务器连 ${console} 用的代理，新授权的邮箱默认沿用`,
+   httpsRequired: '重定向地址必须使用 HTTPS（localhost 除外），请检查 PUBLIC_URL 配置',
+   configured: '已配置',
+@@ -60,8 +60,8 @@ const en: typeof zh = {
+     intro: 'Microsoft mail can only connect via OAuth2. First create an app registration:',
+     steps: [
+       'For account types, choose "Accounts in any organizational directory and personal Microsoft accounts"',
+-      'For redirect URI, choose "Web": {redirect}',
+-      'Under "Certificates & secrets", create a client secret and paste its "Value" below',
++      'For a local install, choose "Mobile and desktop applications" and register this redirect URI: {redirect}',
++      'Public clients do not need a client secret. HTTPS web clients still require one.',
+       'Under "API permissions", add Graph delegated permissions: offline_access, Mail.ReadWrite, Mail.Send, User.Read',
+     ],
+     clientIdLabel: 'Client ID',
+@@ -75,8 +75,8 @@ const en: typeof zh = {
+     steps: [
+       'In "Google Auth Platform", fill in branding and set the audience to "External" ("Internal" for Workspace-only use)',
+       'Under "Data access", add the scope https://mail.google.com/',
+-      'Under "Clients", create a "Web application" with this redirect URI: {redirect}',
+-      'Paste the client ID and client secret below',
++      'For a local install, create a "Desktop app" client. DaMail uses this loopback redirect: {redirect}',
++      'Paste the client ID below. Enter the secret only if your client requires it.',
+     ],
+     clientIdLabel: 'Client ID',
+     clientIdHint: undefined,
+@@ -86,7 +86,7 @@ const en: typeof zh = {
+   clientIdRequired: 'Enter the client ID',
+   clientSecretGoogle: 'Client secret',
+   clientSecretMicrosoft: 'Client secret',
+-  clientSecretRequired: 'Enter the client secret',
++  clientSecretOptional: 'Leave blank unless your OAuth client requires a secret.',
+   proxyHelp: (console: string) => `Proxy the server uses to reach ${console} during authorization. Newly authorized accounts use it by default`,
+   httpsRequired: 'The redirect URI must use HTTPS (except localhost). Check the PUBLIC_URL setting',
+   configured: 'Configured',
+diff --git a/web/src/pages/settings/AccountForm.tsx b/web/src/pages/settings/AccountForm.tsx
+index 2109bbc..0bf1aba 100644
+--- a/web/src/pages/settings/AccountForm.tsx
++++ b/web/src/pages/settings/AccountForm.tsx
+@@ -75,7 +75,7 @@ function SectionTitle({ children }: { children: ReactNode }) {
+ function OAuthProviderRow({ provider, onConfigure }: { provider: OAuthProvider; onConfigure: () => void }) {
+   const meta = OAUTH_META[provider];
+   const cfg = useOAuthConfig(provider);
+-  const ready = Boolean(cfg.data?.clientId && cfg.data.hasSecret);
++  const ready = Boolean(cfg.data?.clientId);
+   return (
+     <div className="oauth-provider">
+       <Flex align="center" gap={12} className="oauth-provider-head">
+diff --git a/web/src/pages/settings/OAuthAppsPage.tsx b/web/src/pages/settings/OAuthAppsPage.tsx
+index 1b9e1c6..f16cf54 100644
+--- a/web/src/pages/settings/OAuthAppsPage.tsx
++++ b/web/src/pages/settings/OAuthAppsPage.tsx
+@@ -82,13 +82,13 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
+           name="clientSecret"
+           label={provider === 'google' ? t.oauthApps.clientSecretGoogle : t.oauthApps.clientSecretMicrosoft}
+           tooltip={tip(t.accountForm.secretTip)}
+-          rules={cfg.data?.hasSecret ? [] : [{ required: true, message: t.oauthApps.clientSecretRequired }]}
++          extra={t.oauthApps.clientSecretOptional}
+         >
+           {/* 还是遮盖值时点进去全选，直接输入就是替换，不会把星号混进新密钥 */}
+           <Input allowClear autoComplete="off" spellCheck={false} onFocus={(e) => e.target.value === cfg.data?.secretHint && e.target.select()} />
+         </Form.Item>
+         <ProxyField help={t.oauthApps.proxyHelp(meta.consoleName.replace(/ .*/, ''))} />
+-        {redirectUri && !redirectUri.startsWith('https://') && !redirectUri.startsWith('http://localhost') && (
++        {redirectUri && !redirectUri.startsWith('https://') && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(redirectUri).hostname) && (
+           <Alert type="warning" showIcon title={t.oauthApps.httpsRequired} style={{ marginBottom: 16 }} />
+         )}
+         <Flex justify="flex-end">
+@@ -103,7 +103,7 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
+ 
+ function TabLabel({ provider }: { provider: OAuthProvider }) {
+   const cfg = useOAuthConfig(provider);
+-  const ready = Boolean(cfg.data?.clientId && cfg.data.hasSecret);
++  const ready = Boolean(cfg.data?.clientId);
+   return (
+     <Space size={8}>
+       {provider === 'microsoft' ? 'Microsoft' : 'Google'}
