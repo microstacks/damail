@@ -5,7 +5,7 @@
   "path": "/",
   "hash": "29f20b4780014ce88e603df7853c415d",
   "rank": 1,
-  "image": {"name": "microstacks/damail@sha256:8a1242b020886e0239c3d37e1d685c762286570ab8e3e4b806969fddf2ba92af"},
+  "image": {"name": "microstacks/damail@sha256:605cead89dec0ec1d50596854679070154a98e8adb6fa982a0f8bba1e2360e79"},
   "command": ["node"],
   "args": ["dist/index.js"],
   "env": [
@@ -15,8 +15,7 @@
     {"key": "HOST", "value": "${BIND_ADDRESS}"},
     {"key": "PUBLIC_URL", "value": "http://127.0.0.1:8787"},
     {"key": "UPDATE_CHECK", "value": "false"},
-    {"key": "DAMAIL_LOCAL_AI_URL", "value": "http://127.0.0.1:11434/v1"},
-    {"key": "DAMAIL_LOCAL_AI_MODEL", "value": "qwen3.5:2b"}
+    {"key": "DAMAIL_CHATGPT_PLAN", "value": "true"}
   ],
   "endpoints": [{"port": 8787, "virtual": 80, "protocol": "tcp"}],
   "volumes": [{"type": "volume", "source": "damail-files", "target": "/data"}],

@@ -10,6 +10,170 @@ index 8948159..6f524e0 100644
  RUN mkdir -p /data && chown node:node /data
  USER node
  VOLUME /data
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index cd7738e..86fb5e2 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -198,6 +198,9 @@ importers:
+       imapflow:
+         specifier: ^2.10.0
+         version: 2.10.0
++      jose:
++        specifier: 6.2.14
++        version: 6.2.14
+       libmime:
+         specifier: ^5.6.3
+         version: 5.6.3
+diff --git a/server/package.json b/server/package.json
+index c86227a..f3537ab 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -21,6 +21,7 @@
+     "html-to-text": "^10.0.1",
+     "htmlparser2": "^10.1.0",
+     "imapflow": "^2.10.0",
++    "jose": "6.2.14",
+     "libmime": "^5.6.3",
+     "libqp": "^3.0.1",
+     "mailparser": "^3.14.1",
+diff --git a/server/src/api/assistant.ts b/server/src/api/assistant.ts
+index 66aad89..0a0cef0 100644
+--- a/server/src/api/assistant.ts
++++ b/server/src/api/assistant.ts
+@@ -7,6 +7,8 @@ import { L } from '../i18n/index.js';
+ import { EFFORTS, getAiSettings, getAssistantAiConfig } from '../services/ai.js';
+ import { checkAiBudget } from '../services/ai-budget.js';
+ import { runAssistant, type AssistantEvent } from '../services/assistant.js';
++import { ActionError } from '../services/actions.js';
++import { CHATGPT_CHANNEL, chatgptModelAccess, chatgptStatus } from '../services/chatgpt-plan.js';
+ import { getThreadSubject } from '../services/mail.js';
+ import {
+   createConversation,
+@@ -52,10 +54,20 @@ export const assistantRoutes = new Hono<AppEnv>()
+   .get('/assistant/models', async (c) => {
+     // 对话框里的模型下拉：各渠道的模型，以及模型配置里助手默认用的模型
+     const s = await getAiSettings();
+-    const { channelId, model, provider, effort } = await getAssistantAiConfig();
++    const { enabled, channelId, model, provider, effort } = await getAssistantAiConfig();
++    const connection = await chatgptStatus(c.var.auth.userId);
++    const access = connection.connected ? await chatgptModelAccess(c.var.auth.userId).catch(() => undefined) : undefined;
++    const channels = s.channels.map(({ id, name, provider, models }) => ({ id, name, provider, models }));
++    if (access?.models.length) {
++      channels.push({ id: CHATGPT_CHANNEL, name: 'ChatGPT plan', provider: 'openai-responses', models: access.models });
++    }
+     return c.json({
+-      channels: s.channels.map(({ id, name, provider, models }) => ({ id, name, provider, models })),
+-      default: { channelId, model, provider, effort },
++      channels,
++      chatgptAvailable: connection.enabled,
++      chatgptModelNames: access?.displayNames,
++      default: access?.models[0] && (!enabled || !channelId)
++        ? { channelId: CHATGPT_CHANNEL, model: access.models[0], provider: 'openai-responses', effort: null }
++        : { channelId, model, provider, effort },
+     });
+   })
+   .get('/assistant/conversations', async (c) => c.json({ items: await listConversations(c.var.auth.userId) }))
+@@ -83,6 +95,17 @@ export const assistantRoutes = new Hono<AppEnv>()
+     const { conversationId, content, channelId, model, effort, context } = chatInput.parse(await c.req.json());
+     const userId = c.var.auth.userId;
+     const auth = c.var.auth;
++    const { enabled, channelId: configuredChannel } = await getAssistantAiConfig();
++    const planRequested = channelId === CHATGPT_CHANNEL ||
++      (!channelId && (!enabled || !configuredChannel) && (await chatgptStatus(userId)).connected);
++    let chatgpt: { access: string; model: string } | undefined;
++    if (planRequested) {
++      const access = await chatgptModelAccess(userId);
++      if (!access) throw new ActionError('Connect an eligible ChatGPT plan under Models first.', 409);
++      const selected = model || access.models[0];
++      if (!selected || !access.models.includes(selected)) throw new ActionError('Choose an available model from your ChatGPT plan.', 400);
++      chatgpt = { access: access.access, model: selected };
++    }
+     // 在创建会话、保存提问、生成标题和开启 SSE 之前拦截，确认重发不会产生重复消息。
+     await checkAiBudget(c.req.header('X-DaMail-AI-Budget') === 'confirm');
+     const isNew = !conversationId;
+@@ -103,7 +126,7 @@ export const assistantRoutes = new Hono<AppEnv>()
+       write({ type: 'conversation', id: conv.id, title: conv.title });
+ 
+       // 新会话边回答边起标题，失败就保留第一句话做标题
+-      const titling = isNew
++      const titling = isNew && !chatgpt
+         ? generateTitle(content)
+             .then(async (title) => {
+               if (!title) return;
+@@ -142,7 +165,7 @@ export const assistantRoutes = new Hono<AppEnv>()
+ 
+       const history = messages.filter((m) => m.content.trim() && !m.error).map((m) => ({ role: m.role, content: withContext(m) }));
+       try {
+-        await runAssistant(auth, history, emit, ac.signal, { channelId, model, effort }, { conversationId: conv.id });
++        await runAssistant(auth, history, emit, ac.signal, { channelId, model, effort }, { conversationId: conv.id, chatgpt });
+       } catch (err) {
+         if (!ac.signal.aborted) {
+           reply.error = (err as Error).message;
+@@ -156,6 +179,6 @@ export const assistantRoutes = new Hono<AppEnv>()
+       if (steps.length) reply.steps = steps.map((s) => (s.status === 'running' ? { ...s, status: 'error', summary: '已停止' } : (s as AssistantStep)));
+       await saveMessages(userId, conv.id, [...messages, reply]);
+       await titling;
+-      write({ type: 'done' });
++      if (!ac.signal.aborted) await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
+     });
+   });
+diff --git a/server/src/api/chatgpt-plan.ts b/server/src/api/chatgpt-plan.ts
+new file mode 100644
+index 0000000..6862ce6
+--- /dev/null
++++ b/server/src/api/chatgpt-plan.ts
+@@ -0,0 +1,30 @@
++import { Hono } from 'hono';
++import { z } from 'zod';
++import { readSession, requireSession, type AppEnv } from '../auth/index.js';
++import { CHATGPT_CALLBACK, chatgptStatus, disconnectChatgpt, finishChatgpt, startChatgpt } from '../services/chatgpt-plan.js';
++
++export const chatgptAdminRoutes = new Hono<AppEnv>()
++  .use('/chatgpt-plan/*', requireSession())
++  .get('/chatgpt-plan/status', async (c) => c.json(await chatgptStatus(c.var.auth.userId)))
++  .post('/chatgpt-plan/start', async (c) => {
++    const { different } = z.object({ different: z.boolean().optional() }).parse(await c.req.json());
++    c.header('Cache-Control', 'no-store');
++    return c.json(await startChatgpt(c.var.auth.userId, different ?? false));
++  })
++  .delete('/chatgpt-plan/session', async (c) => c.json(await disconnectChatgpt(c.var.auth.userId)));
++
++// Keep callback parameters out of DaMail's /api request logger and audit trail.
++export const chatgptCallbackRoutes = new Hono<AppEnv>().get(CHATGPT_CALLBACK, async (c) => {
++  const userId = await readSession(c);
++  let result = 'expired';
++  if (userId) {
++    try {
++      result = await finishChatgpt(userId, new URL(c.req.url).searchParams);
++    } catch {
++      result = 'failed';
++    }
++  }
++  c.header('Cache-Control', 'no-store');
++  c.header('Referrer-Policy', 'no-referrer');
++  return c.redirect('/ai/models?chatgpt=' + result, 303);
++});
+diff --git a/server/src/app.ts b/server/src/app.ts
+index 04a81a2..b7b5e4b 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -14,6 +14,7 @@ import { analyticsRoutes, reportsAdminRoutes, reportsRoutes } from './api/report
+ import { securityAdminRoutes } from './api/security-admin.js';
+ import { assistantRoutes } from './api/assistant.js';
+ import { oauthAdminRoutes, oauthRoutes } from './api/oauth.js';
++import { chatgptAdminRoutes, chatgptCallbackRoutes } from './api/chatgpt-plan.js';
+ import { v1Routes } from './api/v1.js';
+ import { config } from './config.js';
+ import { L, localeMiddleware, t } from './i18n/index.js';
+@@ -73,6 +74,8 @@ export function createApp() {
+   app.route('/api/admin', securityAdminRoutes);
+   app.route('/api/admin', assistantRoutes);
+   app.route('/api/admin', oauthAdminRoutes);
++  app.route('/api/admin', chatgptAdminRoutes);
++  app.route('/', chatgptCallbackRoutes);
+   app.route('/api/oauth', oauthRoutes);
+   app.route('/api/v1/reports', reportsRoutes);
+   app.route('/api/v1/analytics', analyticsRoutes);
 diff --git a/server/src/index.ts b/server/src/index.ts
 index af1b1ad..c0a27ad 100644
 --- a/server/src/index.ts
@@ -60,6 +224,550 @@ index e8abeb8..58d7593 100644
  export async function getAiSettings(): Promise<AiSettings> {
    if (cached) return cached;
    const row = await db.query.settings.findFirst({ where: eq(settings.key, 'ai') });
+diff --git a/server/src/services/assistant.ts b/server/src/services/assistant.ts
+index 660d130..ccfbb10 100644
+--- a/server/src/services/assistant.ts
++++ b/server/src/services/assistant.ts
+@@ -9,11 +9,12 @@ import { intlLocale, L } from '../i18n/index.js';
+ import { prompt } from './catalog.js';
+ import { ActionError } from './actions.js';
+ import { AiError, anthropicClient, CATEGORIES, getAssistantAiConfig, openaiClient, openaiErrorMessage, type AssistantOverride } from './ai.js';
++import { CHATGPT_CHANNEL, CHATGPT_RESOURCE } from './chatgpt-plan.js';
+ import { acquireAiSlot, noteAiSuccess, noteRateLimited, parseRetryAfter } from './ai-limit.js';
+ import { costOf, recordAiRequest, setAnthropicUsage, setOpenAIResponsesUsage, setOpenAIUsage, type AiUsage } from './ai-usage.js';
+ 
+ // session：同一个对话的每一轮用同一个值，供按会话路由的网关（如 OpenCode Go）使用
+-type AssistantConfig = Awaited<ReturnType<typeof getAssistantAiConfig>> & { session: string };
++type AssistantConfig = Awaited<ReturnType<typeof getAssistantAiConfig>> & { session: string; chatgptPlan?: boolean };
+ import { ANALYTICS_RANGES, getAnalytics, type AnalyticsRange } from './analytics.js';
+ import { createDraft, deleteDraft, listDrafts, submitDraft } from './drafts.js';
+ import { MAX_QUERY_CONDITIONS, MAX_QUERY_LENGTH, queryTooLong } from '../lib/search-query.js';
+@@ -309,12 +310,29 @@ export async function runAssistant(
+   emit: Emit,
+   signal: AbortSignal,
+   override?: AssistantOverride,
+-  opts: { conversationId?: number } = {},
++  opts: { conversationId?: number; chatgpt?: { access: string; model: string } } = {},
+ ) {
+-  const c: AssistantConfig = {
+-    ...(await getAssistantAiConfig(override)),
+-    session: `assistant:${opts.conversationId ?? randomUUID()}`,
+-  };
++  const session = `assistant:${opts.conversationId ?? randomUUID()}`;
++  // The ChatGPT catalog is validated by the chat route, not by the saved channel list.
++  const c: AssistantConfig = opts.chatgpt
++    ? {
++        session,
++        chatgptPlan: true,
++        enabled: true,
++        provider: 'openai-responses',
++        channelId: CHATGPT_CHANNEL + ':' + auth.userId,
++        channelName: 'ChatGPT plan',
++        model: opts.chatgpt.model,
++        baseUrl: CHATGPT_RESOURCE,
++        apiKey: opts.chatgpt.access,
++        headers: {},
++        price: null,
++        concurrency: 1,
++        effort: override?.effort ?? null,
++        analysisEnabled: false,
++        accountIds: null,
++      }
++    : { ...(await getAssistantAiConfig(override)), session };
+   if (!c.enabled) throw new AiError(L('AI 未启用，请先在「模型配置」里配置模型', 'AI is not enabled. Configure a model under Models first'));
+   emit({ type: 'model', model: c.model, channelName: c.channelName });
+   const system = await systemPrompt();
+@@ -573,7 +591,7 @@ async function loopOpenAI(c: AssistantConfig, auth: AuthContext, system: string,
+ }
+ 
+ async function loopOpenAIResponses(c: AssistantConfig, auth: AuthContext, system: string, turns: ChatTurn[], emit: Emit, signal: AbortSignal, totals: Totals) {
+-  const client = openaiClient(c, { session: c.session });
++  const client = openaiClient(c, { session: c.session, ...(c.chatgptPlan ? { maxRetries: 0 } : {}) });
+   const defs: OpenAI.Responses.FunctionTool[] = Object.entries(tools).map(([name, t]) => ({
+     type: 'function',
+     name,
+@@ -581,6 +599,9 @@ async function loopOpenAIResponses(c: AssistantConfig, auth: AuthContext, system
+     parameters: z.toJSONSchema(t.schema) as Record<string, unknown>,
+     strict: false,
+   }));
++  const definitions: OpenAI.Responses.Tool[] = c.chatgptPlan
++    ? [{ type: 'namespace', name: 'mail', description: 'Search and work with mail in DaMail.', tools: defs }]
++    : defs;
+   const input: OpenAI.Responses.ResponseInputItem[] = turns.map((t) => ({ type: 'message', role: t.role, content: t.content }));
+ 
+   for (let round = 0; round < MAX_ROUNDS; round++) {
+@@ -611,7 +632,7 @@ async function loopOpenAIResponses(c: AssistantConfig, auth: AuthContext, system
+           model: c.model,
+           instructions: system,
+           input,
+-          tools: defs,
++          tools: definitions,
+           stream: true,
+           store: false,
+           // 设置了思考强度时才要推理参数：非推理模型会拒绝 reasoning / 加密推理内容。
+@@ -701,6 +722,7 @@ async function loopOpenAIResponses(c: AssistantConfig, auth: AuthContext, system
+         await recordAiRequest(c, 'assistant', { started, usage, error: L('已中止', 'Aborted') });
+         return;
+       }
++      if (c.chatgptPlan && !completedOutput) throw await fail('The ChatGPT response ended before completion.');
+       await recordAiRequest(c, 'assistant', { started, usage, error: null });
+     } catch (err) {
+       await handleOpenAIStreamError(err, c, started, usage, signal);
+@@ -747,8 +769,11 @@ async function loopOpenAIResponses(c: AssistantConfig, auth: AuthContext, system
+       } else if (item.type === 'function_call' && item.name) {
+         const callId = item.call_id || `call_${round}_${toExec.length}`;
+         const args = typeof item.arguments === 'string' ? item.arguments : '';
+-        toExec.push({ call_id: callId, name: item.name, arguments: args });
+-        input.push({ type: 'function_call', call_id: callId, name: item.name, arguments: args || '{}' });
++        const tool = c.chatgptPlan ? item.name.replace(/^mail\./, '') : item.name;
++        toExec.push({ call_id: callId, name: tool, arguments: args });
++        input.push({ type: 'function_call', call_id: callId, name: item.name, arguments: args || '{}',
++          ...('namespace' in item && typeof item.namespace === 'string' ? { namespace: item.namespace } : {}),
++        });
+       }
+     }
+ 
+diff --git a/server/src/services/chatgpt-plan.ts b/server/src/services/chatgpt-plan.ts
+new file mode 100644
+index 0000000..ed92823
+--- /dev/null
++++ b/server/src/services/chatgpt-plan.ts
+@@ -0,0 +1,226 @@
++import { createHash, randomBytes, randomUUID } from 'node:crypto';
++import { eq } from 'drizzle-orm';
++import { createRemoteJWKSet, jwtVerify } from 'jose';
++import { z } from 'zod';
++import { config } from '../config.js';
++import { db } from '../db/index.js';
++import { settings } from '../db/schema.js';
++import { decryptSecret, encryptSecret } from '../lib/crypto.js';
++import { ActionError } from './actions.js';
++
++const issuer = 'https://auth.openai.com';
++const oauth = issuer + '/api/accounts/oauth';
++const jwks = createRemoteJWKSet(new URL(issuer + '/.well-known/jwks.json'), { timeoutDuration: 5000 });
++export const CHATGPT_CHANNEL = 'chatgpt-plan';
++export const CHATGPT_RESOURCE = 'https://api.openai.com/v1';
++export const CHATGPT_CALLBACK = '/auth/chatgpt/callback';
++const dynamicClient = 'dynamic_agent_client';
++const planScope = 'chatgpt.tokens.use.direct';
++const scopes = 'openid profile email offline_access resource.invoke ' + planScope;
++
++export function chatgptEnabled() {
++  if (process.env.DAMAIL_CHATGPT_PLAN !== 'true') return false;
++  const url = new URL(config.publicUrl);
++  return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash;
++}
++
++type Tokens = { access: string; refresh: string; expiresAt: number };
++type Profile = { clientId: string; subject: string; email?: string; tokens?: Tokens };
++type Attempt = { state: string; verifier: string; nonce: string; expiresAt: number; redirectUri: string; prior?: Omit<Profile, 'tokens'> };
++const pending = new Map<number, Attempt>();
++const operations = new Map<number, Promise<unknown>>();
++type Catalog = { models: string[]; displayNames: Record<string, string> };
++const catalogs = new Map<number, Catalog & { expiresAt: number }>();
++const profileKey = (userId: number) => 'chatgpt-plan.user.' + userId;
++const hostKey = 'chatgpt-plan.host';
++
++async function saved(key: string) {
++  return (await db.query.settings.findFirst({ where: eq(settings.key, key) }))?.value;
++}
++
++async function readProfile(userId: number): Promise<Profile | undefined> {
++  const row = (await saved(profileKey(userId))) as { encrypted?: string } | undefined;
++  return row?.encrypted ? JSON.parse(decryptSecret(row.encrypted)) as Profile : undefined;
++}
++
++async function writeProfile(userId: number, profile: Profile) {
++  const value = { encrypted: encryptSecret(JSON.stringify(profile)) };
++  await db.insert(settings).values({ key: profileKey(userId), value })
++    .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: new Date() } });
++}
++
++// The single DaMail task serializes rotating refresh tokens with connect/disconnect.
++async function serialize<T>(userId: number, run: () => Promise<T>): Promise<T> {
++  const next = (operations.get(userId) ?? Promise.resolve()).catch(() => {}).then(run);
++  operations.set(userId, next);
++  try {
++    return await next;
++  } finally {
++    if (operations.get(userId) === next) operations.delete(userId);
++  }
++}
++
++function requireEnabled() {
++  if (!chatgptEnabled()) throw new ActionError('ChatGPT plan sign-in is available only on the configured loopback deployment.', 403);
++}
++
++async function hostId() {
++  const previous = (await saved(hostKey)) as { id?: string } | undefined;
++  if (previous?.id) return previous.id;
++  await db.insert(settings).values({ key: hostKey, value: { id: 'urn:uuid:' + randomUUID() } }).onConflictDoNothing();
++  return ((await saved(hostKey)) as { id: string }).id;
++}
++
++export async function chatgptStatus(userId: number) {
++  if (!chatgptEnabled()) return { enabled: false, connected: false };
++  const profile = await readProfile(userId);
++  return { enabled: true, connected: Boolean(profile?.tokens), email: profile?.email };
++}
++
++export async function startChatgpt(userId: number, different: boolean) {
++  requireEnabled();
++  return serialize(userId, async () => {
++    const profile = await readProfile(userId);
++    if (profile?.tokens && different) throw new ActionError('Disconnect the active ChatGPT account before switching.', 409);
++    const prior = !different && profile ? { clientId: profile.clientId, subject: profile.subject, email: profile.email } : undefined;
++    const state = randomBytes(32).toString('base64url');
++    const verifier = randomBytes(48).toString('base64url');
++    const nonce = randomBytes(32).toString('base64url');
++    const redirectUri = new URL(CHATGPT_CALLBACK, config.publicUrl).href;
++    const ext_agent_host_id = await hostId();
++    const now = Date.now();
++    for (const [id, attempt] of pending) if (attempt.expiresAt <= now) pending.delete(id);
++    pending.set(userId, { state, verifier, nonce, expiresAt: now + 600_000, redirectUri, prior });
++    const target = new URL(issuer + '/api/accounts/authorize');
++    target.search = new URLSearchParams({
++      client_id: prior?.clientId ?? dynamicClient,
++      ...(prior ? (prior.email ? { login_hint: prior.email } : {}) : { agent_name_hint: 'DaMail' }),
++      ext_agent_host_id, state, nonce, redirect_uri: redirectUri,
++      response_type: 'code', scope: scopes, resource: CHATGPT_RESOURCE,
++      code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
++    }).toString();
++    return { url: target.href };
++  });
++}
++
++const tokenSchema = z.object({
++  id_token: z.string().min(1).max(65_536).optional(),
++  access_token: z.string().min(1).optional(),
++  refresh_token: z.string().min(1).optional(),
++  scope: z.string().optional(),
++  expires_in: z.number().positive().optional(),
++  token_type: z.string().optional(),
++});
++const terminalRefresh = new Set([
++  'invalid_grant', 'invalid_refresh_token', 'token_expired', 'refresh_token_expired', 'refresh_token_invalidated', 'refresh_token_reused',
++]);
++
++class TokenError extends Error {
++  constructor(readonly code?: string) { super('OpenAI could not renew or complete the ChatGPT connection.'); }
++}
++
++async function tokenRequest(params: Record<string, string>) {
++  const response = await fetch(oauth + '/token', {
++    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
++    body: new URLSearchParams({ ...params, resource: CHATGPT_RESOURCE }),
++  });
++  const body = await response.json();
++  if (!response.ok) throw new TokenError(typeof body?.error === 'string' ? body.error : undefined);
++  return tokenSchema.parse(body);
++}
++
++function tokensFrom(body: z.infer<typeof tokenSchema>): Tokens | undefined {
++  const granted = new Set(body.scope?.split(/\s+/));
++  if (!granted.has(planScope) || !granted.has('resource.invoke')) return undefined;
++  if (!body.access_token || !body.refresh_token || !body.expires_in || body.token_type?.toLowerCase() !== 'bearer') {
++    throw new TokenError();
++  }
++  return { access: body.access_token, refresh: body.refresh_token, expiresAt: Date.now() + body.expires_in * 1000 };
++}
++
++export async function finishChatgpt(userId: number, query: URLSearchParams) {
++  requireEnabled();
++  return serialize(userId, async () => {
++    const attempt = pending.get(userId);
++    if (!attempt || attempt.state !== query.get('state')) return 'expired';
++    pending.delete(userId);
++    if (attempt.expiresAt <= Date.now()) return 'expired';
++    if (query.has('iss') && query.get('iss') !== issuer) return 'failed';
++    if (query.has('error')) return query.get('error') === 'access_denied' ? 'declined' : 'failed';
++    const code = query.get('code');
++    const issued = query.get('client_id');
++    const clientId = attempt.prior?.clientId ?? issued;
++    if (!code || !clientId || clientId === dynamicClient || clientId.length > 256 ||
++        (attempt.prior && issued && issued !== clientId)) return 'failed';
++    const body = await tokenRequest({
++      grant_type: 'authorization_code', client_id: clientId, code,
++      code_verifier: attempt.verifier, redirect_uri: attempt.redirectUri,
++    });
++    if (!body.id_token) return 'failed';
++    const { payload } = await jwtVerify(body.id_token, jwks, {
++      issuer, audience: clientId, algorithms: ['RS256'], clockTolerance: 5,
++      requiredClaims: ['sub', 'exp', 'iat', 'nonce'],
++    });
++    if (payload.nonce !== attempt.nonce || !payload.sub || (attempt.prior && attempt.prior.subject !== payload.sub)) return 'failed';
++    const tokens = tokensFrom(body);
++    if (!tokens) return 'declined';
++    const email = typeof payload.email === 'string' ? payload.email : undefined;
++    await writeProfile(userId, { subject: payload.sub, clientId, email, tokens });
++    catalogs.delete(userId);
++    return 'connected';
++  });
++}
++
++export async function disconnectChatgpt(userId: number) {
++  requireEnabled();
++  return serialize(userId, async () => {
++    pending.delete(userId);
++    catalogs.delete(userId);
++    const profile = await readProfile(userId);
++    if (!profile?.tokens) return { revoked: true };
++    const { tokens, ...registration } = profile;
++    const revoked = await fetch(oauth + '/revoke', {
++      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
++      body: new URLSearchParams({ client_id: profile.clientId, token: tokens.refresh, token_type_hint: 'refresh_token' }),
++    }).then((r) => r.ok).catch(() => false);
++    await writeProfile(userId, registration);
++    return { revoked };
++  });
++}
++
++export async function chatgptModelAccess(userId: number): Promise<(Catalog & { access: string }) | undefined> {
++  if (!chatgptEnabled()) return undefined;
++  return serialize(userId, async () => {
++    const profile = await readProfile(userId);
++    if (!profile?.tokens) return undefined;
++    let tokens = profile.tokens;
++    if (tokens.expiresAt < Date.now() + 60_000) {
++      try {
++        const body = await tokenRequest({ grant_type: 'refresh_token', client_id: profile.clientId, refresh_token: tokens.refresh });
++        const renewed = tokensFrom(body);
++        await writeProfile(userId, { ...profile, tokens: renewed });
++        if (!renewed) return undefined;
++        tokens = renewed;
++      } catch (error) {
++        if (!(error instanceof TokenError && error.code && terminalRefresh.has(error.code))) throw error;
++        await writeProfile(userId, { ...profile, tokens: undefined });
++        catalogs.delete(userId);
++        return undefined;
++      }
++    }
++    const cached = catalogs.get(userId);
++    if (cached && cached.expiresAt > Date.now()) return { access: tokens.access, models: cached.models, displayNames: cached.displayNames };
++    const response = await fetch(CHATGPT_RESOURCE + '/models', {
++      headers: { authorization: 'Bearer ' + tokens.access }, redirect: 'error', signal: AbortSignal.timeout(8000),
++    });
++    if (!response.ok) throw new ActionError('Could not load models for this ChatGPT plan (HTTP ' + response.status + ').', 502);
++    const catalog = z.object({ models: z.array(z.object({
++      slug: z.string().min(1), visibility: z.string(), display_name: z.string().optional(),
++    })) }).parse(await response.json());
++    const visible = catalog.models.filter((model) => model.visibility === 'list');
++    const models = [...new Set(visible.map((model) => model.slug))];
++    const displayNames = Object.fromEntries(visible.map((model) => [model.slug, model.display_name || model.slug]));
++    catalogs.set(userId, { expiresAt: Date.now() + 300_000, models, displayNames });
++    return { access: tokens.access, models, displayNames };
++  });
++}
+diff --git a/web/src/components/AssistantPanel.tsx b/web/src/components/AssistantPanel.tsx
+index 2c911a0..1d4ee11 100644
+--- a/web/src/components/AssistantPanel.tsx
++++ b/web/src/components/AssistantPanel.tsx
+@@ -38,6 +38,7 @@ import { MARKDOWN_COMPONENTS, withCitations } from './assistant/markdown';
+ import type { ConversationSummary, MsgContext } from './assistant/types';
+ import { LIST_KEY, readLocal, setConversationTitle, useAssistantChat, writeLocal } from './assistant/useAssistantChat';
+ import { EmptyBlock } from './EmptyBlock';
++import { CHATGPT_USAGE } from './ChatGPTPlan';
+ import { Tooltip } from './Tooltip';
+ 
+ const MODEL_KEY = 'damail.assistant.model';
+@@ -45,6 +46,8 @@ const EFFORT_KEY = 'damail.assistant.effort';
+ 
+ type ModelOptions = {
+   channels: Array<{ id: string; name: string; provider: AiProvider; models: string[] }>;
++  chatgptAvailable: boolean;
++  chatgptModelNames?: Record<string, string>;
+   default: { channelId: string | null; model: string; provider: AiProvider; effort: AiEffort | null };
+ };
+ 
+@@ -97,6 +100,9 @@ export default function AssistantPanel({ open, expanded, username, onClose, onEx
+   const picked = pick ? opts?.channels.find((c) => c.id === pickChannel && c.models.includes(pickModel ?? '')) : undefined;
+   // 选的模型被删掉了就当作默认
+   const modelValue = picked ? pick : '';
++  const usingChatgpt = (picked?.id ?? opts?.default.channelId) === 'chatgpt-plan';
++  const modelName = (id: string | null | undefined, model: string) =>
++    id === 'chatgpt-plan' ? opts?.chatgptModelNames?.[model] ?? model : model;
+   const provider = picked?.provider ?? opts?.default.provider ?? 'anthropic';
+   const effortValue = EFFORTS[provider].includes(effort as AiEffort) ? effort : '';
+   const choose = (key: string, value: string, set: (v: string) => void) => {
+@@ -465,6 +471,16 @@ export default function AssistantPanel({ open, expanded, username, onClose, onEx
+                 // 发送按钮挪到底栏右侧，和模型、思考强度排在同一行
+                 suffix={false}
+                 footer={(actionNode) => (
++                  <Flex vertical gap={4}>
++                  {usingChatgpt && (
++                    <Flex align="center" gap={8} wrap>
++                      <Typography.Text type="secondary">{t.aiSettings.chatgpt.inUse}</Typography.Text>
++                      <Typography.Link href={CHATGPT_USAGE} target="_blank" rel="noopener noreferrer">{t.aiSettings.chatgpt.manage}</Typography.Link>
++                    </Flex>
++                  )}
++                  {opts?.chatgptAvailable && !opts.channels.length && (
++                    <Typography.Link onClick={() => { navigate('/ai/models'); onClose(); }}>{t.aiSettings.chatgpt.title}</Typography.Link>
++                  )}
+                   <Flex align="center" justify="space-between" gap={8} className="assistant-composer-foot">
+                     {/* 窄的时候不换行，模型名过长时省略，思考强度按需收缩避免裁掉发送按钮 */}
+                     <Flex align="center" gap={6} className="assistant-composer-chips" style={{ minWidth: 0 }}>
+@@ -475,16 +491,20 @@ export default function AssistantPanel({ open, expanded, username, onClose, onEx
+                         prefix={<ThunderboltOutlined />}
+                         value={modelValue}
+                         onChange={(v: string) => choose(MODEL_KEY, v, setPick)}
+-                        labelRender={({ value }) => (value ? String(value).split(SEP)[1] : (opts?.default.model || t.assistant.defaultModelPlain))}
++                        labelRender={() => picked
++                          ? modelName(picked.id, pickModel)
++                          : opts?.default.model ? modelName(opts.default.channelId, opts.default.model) : t.assistant.defaultModelPlain}
+                         popupMatchSelectWidth={false}
+                         classNames={{ popup: { root: 'assistant-select-popup' } }}
+                         style={{ flex: '0 1 auto', minWidth: 0, maxWidth: isMobile ? 'min(180px, 44vw)' : 200 }}
+                         aria-label={t.assistant.model}
+                         options={[
+-                          { value: '', label: opts?.default.model ? t.assistant.defaultModel(opts.default.model) : t.assistant.defaultModelPlain },
++                          { value: '', label: opts?.default.model
++                            ? t.assistant.defaultModel(modelName(opts.default.channelId, opts.default.model))
++                            : t.assistant.defaultModelPlain },
+                           ...(opts?.channels
+                             .filter((c) => c.models.length)
+-                            .map((c) => ({ label: c.name, title: c.name, options: c.models.map((m) => ({ value: `${c.id}${SEP}${m}`, label: m })) })) ?? []),
++                            .map((c) => ({ label: c.name, title: c.name, options: c.models.map((m) => ({ value: `${c.id}${SEP}${m}`, label: modelName(c.id, m) })) })) ?? []),
+                         ]}
+                       />
+                       <Select
+@@ -509,6 +529,7 @@ export default function AssistantPanel({ open, expanded, username, onClose, onEx
+                     </Flex>
+                     <span className="assistant-composer-action">{actionNode}</span>
+                   </Flex>
++                  </Flex>
+                 )}
+               />
+             )}
+diff --git a/web/src/components/ChatGPTPlan.tsx b/web/src/components/ChatGPTPlan.tsx
+new file mode 100644
+index 0000000..b6f0950
+--- /dev/null
++++ b/web/src/components/ChatGPTPlan.tsx
+@@ -0,0 +1,79 @@
++import { useQuery, useQueryClient } from '@tanstack/react-query';
++import { Alert, App, Button, Card, Flex, Space, Tag, Typography } from 'antd';
++import { useState } from 'react';
++import { useSearchParams } from 'react-router';
++import { api } from '../api';
++import { t } from '../i18n';
++
++export const CHATGPT_USAGE = 'https://chatgpt.com/settings/usage';
++type Status = { enabled: boolean; connected: boolean; email?: string };
++
++export function ChatGPTPlan() {
++  const { message } = App.useApp();
++  const qc = useQueryClient();
++  const [params, setParams] = useSearchParams();
++  const [busy, setBusy] = useState(false);
++  const status = useQuery({
++    queryKey: ['chatgpt-plan'], queryFn: () => api<Status>('/api/admin/chatgpt-plan/status'),
++  });
++  const copy = t.aiSettings.chatgpt;
++  if (!status.data?.enabled) return null;
++  const result = params.get('chatgpt');
++  const notice = result === 'connected' ? copy.connected : result === 'declined' ? copy.declined : result ? copy.failed : null;
++  const connect = async (different = false) => {
++    setBusy(true);
++    try {
++      const { url } = await api<{ url: string }>('/api/admin/chatgpt-plan/start', { method: 'POST', body: { different } });
++      window.location.assign(url);
++    } catch (err) {
++      message.error((err as Error).message);
++      setBusy(false);
++    }
++  };
++  const disconnect = async () => {
++    setBusy(true);
++    try {
++      const { revoked } = await api<{ revoked: boolean }>('/api/admin/chatgpt-plan/session', { method: 'DELETE' });
++      setParams((current) => { const next = new URLSearchParams(current); next.delete('chatgpt'); return next; }, { replace: true });
++      await Promise.all([qc.invalidateQueries({ queryKey: ['chatgpt-plan'] }), qc.invalidateQueries({ queryKey: ['assistant-models'] })]);
++      if (!revoked) message.warning(copy.disconnectWarning);
++    } catch (err) {
++      message.error((err as Error).message);
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  return (
++    <Card title={copy.title}>
++      <Flex vertical gap={12}>
++        {notice && (
++          <Alert type={result === 'connected' ? 'success' : 'warning'} title={notice} showIcon closable
++            afterClose={() => setParams((current) => {
++              const next = new URLSearchParams(current);
++              next.delete('chatgpt');
++              return next;
++            }, { replace: true })} />
++        )}
++        <Typography.Text type="secondary">{copy.disclosure}</Typography.Text>
++        {status.data.connected ? (
++          <Flex justify="space-between" gap={12} wrap>
++            <Space wrap>
++              <Tag color="success">{copy.statusConnected}</Tag>
++              {status.data.email && <Typography.Text style={{ overflowWrap: 'anywhere' }}>{status.data.email}</Typography.Text>}
++              <Typography.Link href={CHATGPT_USAGE} target="_blank" rel="noopener noreferrer">{copy.manage}</Typography.Link>
++            </Space>
++            <Space wrap>
++              <Button loading={busy} onClick={() => void disconnect()}>{copy.disconnect}</Button>
++            </Space>
++          </Flex>
++        ) : (
++          <Space wrap>
++            <Button data-oai-siwc-button type="primary" loading={busy} onClick={() => void connect()}>{copy.connect}</Button>
++            {status.data.email && <Button disabled={busy} onClick={() => void connect(true)}>{copy.switchAccount}</Button>}
++          </Space>
++        )}
++      </Flex>
++    </Card>
++  );
++}
+diff --git a/web/src/i18n/messages/aiSettings.ts b/web/src/i18n/messages/aiSettings.ts
+index 04d5894..27a0e23 100644
+--- a/web/src/i18n/messages/aiSettings.ts
++++ b/web/src/i18n/messages/aiSettings.ts
+@@ -1,4 +1,18 @@
+ const zh = {
++  chatgpt: {
++    title: 'ChatGPT 套餐',
++    connect: '使用 ChatGPT 继续',
++    connected: 'ChatGPT 套餐已连接。',
++    declined: '未授予 ChatGPT 套餐使用权限。',
++    failed: '无法连接 ChatGPT。请重试。',
++    inUse: '使用 ChatGPT 套餐',
++    statusConnected: '已连接',
++    disclosure: '选择此套餐时，助手的请求和相关邮件内容将发送至 OpenAI。',
++    manage: '管理用量',
++    switchAccount: '切换账号',
++    disconnect: '断开连接',
++    disconnectWarning: '已在本地断开连接。请在 ChatGPT 设置中确认撤销。',
++  },
+   openaiCompat: 'OpenAI Chat',
+   openaiCompatApi: 'OpenAI Chat',
+   openaiResponses: 'OpenAI Responses',
+@@ -111,6 +125,20 @@ const zh = {
+ };
+ 
+ const en: typeof zh = {
++  chatgpt: {
++    title: 'ChatGPT plan',
++    connect: 'Continue with ChatGPT',
++    connected: 'Your ChatGPT plan is connected.',
++    declined: 'Permission to use your ChatGPT plan was not granted.',
++    failed: 'Could not connect to ChatGPT. Please try again.',
++    inUse: 'Using ChatGPT plan',
++    statusConnected: 'Connected',
++    disclosure: 'When this plan is selected, assistant requests and relevant email content are sent to OpenAI.',
++    manage: 'Manage usage',
++    switchAccount: 'Switch account',
++    disconnect: 'Disconnect',
++    disconnectWarning: 'Disconnected locally. Check ChatGPT settings to confirm revocation.',
++  },
+   openaiCompat: 'OpenAI Chat',
+   openaiCompatApi: 'OpenAI Chat',
+   openaiResponses: 'OpenAI Responses',
 diff --git a/web/src/i18n/messages/oauthApps.ts b/web/src/i18n/messages/oauthApps.ts
 index 80e6ce6..71d9d32 100644
 --- a/web/src/i18n/messages/oauthApps.ts
@@ -126,6 +834,26 @@ index 80e6ce6..71d9d32 100644
    proxyHelp: (console: string) => `Proxy the server uses to reach ${console} during authorization. Newly authorized accounts use it by default`,
    httpsRequired: 'The redirect URI must use HTTPS (except localhost). Check the PUBLIC_URL setting',
    configured: 'Configured',
+diff --git a/web/src/pages/ai/AiSettingsPage.tsx b/web/src/pages/ai/AiSettingsPage.tsx
+index 5decb59..dc48e08 100644
+--- a/web/src/pages/ai/AiSettingsPage.tsx
++++ b/web/src/pages/ai/AiSettingsPage.tsx
+@@ -36,6 +36,7 @@ import {
+   Typography,
+ } from 'antd';
+ import { useEffect, useState } from 'react';
++import { ChatGPTPlan } from '../../components/ChatGPTPlan';
+ import { Navigate, useSearchParams } from 'react-router';
+ import { api, type AiChannel, type AiChannelStatus, type AiEffort, type AiProvider, type AiSettings, type Insight, type ModelPrice } from '../../api';
+ import { InsightCard } from '../../components/Insight';
+@@ -747,6 +748,7 @@ export function AiSettingsPage() {
+         </Flex>
+         <div style={{ flex: 1, minHeight: 0, overflow: 'auto', marginTop: 16 }}>
+           <Flex vertical gap={16}>
++            <ChatGPTPlan />
+             <Card
+               size="small"
+               title={
 diff --git a/web/src/pages/settings/AccountForm.tsx b/web/src/pages/settings/AccountForm.tsx
 index 2109bbc..0bf1aba 100644
 --- a/web/src/pages/settings/AccountForm.tsx

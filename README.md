@@ -1,15 +1,14 @@
 # DaMail
 
-A loopback-only email assistant: DaMail, PostgreSQL with pgvector, and Ollama
-with preloaded Qwen 3.5 2B. Gmail and Outlook connect directly to their providers.
-No broker, shared OAuth credentials, or cloud inference service is required.
+A loopback-only email assistant: DaMail and PostgreSQL with pgvector. Gmail
+and Outlook connect directly to their providers. For inference, connect a
+ChatGPT plan from DaMail, or add an existing OpenAI-compatible endpoint.
 
 ```text
 DaMail
 ├── PostgreSQL + pgvector
 │   └── Credentials → DaMail/Credentials
-├── Credentials
-└── Ollama + qwen3.5:2b
+└── Credentials
 ```
 
 ## Deploy
@@ -27,7 +26,7 @@ From a local checkout, run `stack deploy --stack "$PWD" damail 127.0.0.1`.
 Open <http://127.0.0.1:8787> on the machine running the stack and create the
 local administrator. Use that exact origin for sign-in, not `localhost`, a
 `.local` alias, or a public bind: the callback uses the same DaMail session
-cookie. Keep ports 5432, 7373 and 11434 private. PostgreSQL state, the database
+cookie. Keep ports 5432 and 7373 private. PostgreSQL state, the database
 credential, and DaMail's files and encryption key use three separate volumes;
 back them up together.
 
@@ -37,10 +36,20 @@ To verify the local route:
 curl -fsS http://127.0.0.1:8787/healthz
 ```
 
-The first deployment downloads the preloaded model image (about 2.4 GiB on
-ARM64). Ollama does not need to pull a model at runtime. Local Ollama is
-preselected for the assistant; automatic mail analysis starts disabled. The
-first AI request may take longer on CPU.
+## Connect ChatGPT
+
+Open **Models → ChatGPT plan → Continue with ChatGPT**. In the browser,
+authorize eligible use of your ChatGPT plan, then return to DaMail. The
+assistant lists the models available to the connected account. DaMail does
+not download a local model, request an API key, or require a broker or client
+secret for this flow. See the official
+[Sign in with ChatGPT guide](https://developers.openai.com/siwc/token-sharing-open-source).
+
+DaMail sends assistant prompts and any relevant mail context to OpenAI only
+when you use the ChatGPT plan channel. The local mailbox credentials are
+separate, and the ChatGPT plan is not used for background mail analysis.
+Use a test mailbox before connecting work email. To use a self-hosted vLLM
+or Ollama endpoint instead, configure it under **Models → Add channel**.
 
 ## Connect Gmail
 
@@ -93,9 +102,8 @@ configure Telegram, Teams or WhatsApp.
 ## Build
 
 The image uses [DaMail](https://github.com/gopkg-dev/damail), MIT licensed,
-at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch makes OAuth
-secrets optional in the UI and seeds the local model for new databases. DaMail
-already implements authorization code with S256 PKCE.
+at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch makes mailbox
+OAuth secrets optional and adds the ChatGPT plan provider for the assistant.
 
 ```sh
 PATCH="$PWD/damail.patch"
@@ -103,5 +111,12 @@ git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
-  -t microstacks/damail:cb7f52c-pkce-v1 /tmp/damail-upstream
+  -t microstacks/damail:cb7f52c-chatgpt-plan-v2 /tmp/damail-upstream
+```
+
+The mocked provider test exercises the callback and an assistant tool round
+trip without sending any mail content or credentials to OpenAI:
+
+```sh
+bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-chatgpt-plan-v2
 ```
