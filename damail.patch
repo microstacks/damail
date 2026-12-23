@@ -559,6 +559,27 @@ index 0000000..ed92823
 +    return { access: tokens.access, models, displayNames };
 +  });
 +}
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+index 398b85e..b9c2759 100644
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -102,10 +102,15 @@ export const oauthConfigInput = z.object({
+ });
+ 
+ const settingsKey = (p: OAuthProvider) => `oauth.${p}`;
++const defaultGoogleClientId = process.env.DAMAIL_GOOGLE_CLIENT_ID?.trim();
+ 
+ async function loadConfig(p: OAuthProvider): Promise<StoredConfig | null> {
+   const row = await db.query.settings.findFirst({ where: eq(settings.key, settingsKey(p)) });
+-  return (row?.value as StoredConfig | undefined) ?? null;
++  const saved = row?.value as StoredConfig | undefined;
++  if (saved) return saved;
++  return p === 'google' && defaultGoogleClientId
++    ? { clientId: defaultGoogleClientId, clientSecretEnc: null }
++    : null;
+ }
+ 
+ // 客户端密钥只给前端看首尾几位，中间用星号
 diff --git a/web/src/components/AssistantPanel.tsx b/web/src/components/AssistantPanel.tsx
 index 2c911a0..1d4ee11 100644
 --- a/web/src/components/AssistantPanel.tsx

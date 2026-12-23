@@ -21,7 +21,8 @@ done
 docker run -d --name "$prefix-app" --network "$prefix" -p 127.0.0.1::8787 \
   -v "$here/chatgpt-plan.mock.mjs:/app/provider.mock.mjs:ro" \
   -e DATABASE_URL="postgres://damail:$password@$prefix-db:5432/damail" \
-  -e PUBLIC_URL=http://127.0.0.1:8787 -e UPDATE_CHECK=false -e DAMAIL_CHATGPT_PLAN=true \
+  -e DAMAIL_GOOGLE_CLIENT_ID=google-default-client \
+  -e PUBLIC_URL=http://127.0.0.1 -e UPDATE_CHECK=false -e DAMAIL_CHATGPT_PLAN=true \
   "$image" node --import /app/provider.mock.mjs dist/index.js >/dev/null
 
 ADDR="http://$(docker port "$prefix-app" 8787/tcp)" node --input-type=module <<'JS'
@@ -49,6 +50,30 @@ const setup = await request('/api/auth/setup', {
 assert.equal(setup.status, 200);
 const cookie = setup.headers.get('set-cookie').split(';')[0];
 const headers = { cookie, 'content-type': 'application/json', 'x-damail': '1' };
+for (const code of ['default-client', 'without-secret', 'with-secret']) {
+  const useDefault = code === 'default-client';
+  const withSecret = code === 'with-secret';
+  const clientId = useDefault ? 'google-default-client' : 'google-smoke-client';
+  const payload = { clientId, ...(withSecret ? { clientSecret: 'test-only-client-secret' } : {}) };
+  const config = await request('/api/admin/oauth/google', useDefault ? { headers } : {
+    method: 'PUT', headers, body: JSON.stringify(payload),
+  });
+  assert.equal(config.status, 200);
+  const settings = await config.json();
+  assert.equal(settings.clientId, clientId);
+  assert.equal(settings.hasSecret, withSecret);
+  const launch = await request('/api/oauth/google/start', { headers });
+  assert.equal(launch.status, 302);
+  const google = new URL(launch.headers.get('location'));
+  assert.equal(google.origin, 'https://accounts.google.com');
+  assert.equal(google.searchParams.get('client_id'), clientId);
+  assert.equal(google.searchParams.get('redirect_uri'), 'http://127.0.0.1/api/oauth/google/callback');
+  assert.equal(google.searchParams.get('code_challenge_method'), 'S256');
+  const query = new URLSearchParams({ code, state: google.searchParams.get('state') });
+  const callback = await request('/api/oauth/google/callback?' + query, { headers });
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get('location'), base).searchParams.get('oauth_error'), 'exchange_fixture_' + code);
+}
 const start = async () => {
   const response = await request(root + '/start', { method: 'POST', headers, body: '{}' });
   assert.equal(response.status, 200);
@@ -63,7 +88,7 @@ const callback = async (attempt, code, { state = attempt.searchParams.get('state
 const first = await start();
 assert.equal(first.origin, 'https://auth.openai.com');
 assert.equal(first.searchParams.get('client_id'), 'dynamic_agent_client');
-assert.equal(first.searchParams.get('redirect_uri'), 'http://127.0.0.1:8787/auth/chatgpt/callback');
+assert.equal(first.searchParams.get('redirect_uri'), 'http://127.0.0.1/auth/chatgpt/callback');
 assert.equal(first.searchParams.get('code_challenge_method'), 'S256');
 assert.equal(await callback(first, first.searchParams.get('nonce'), { state: 'invalid' }), 'expired');
 assert.equal(await callback(first, 'no-consent.' + first.searchParams.get('nonce')), 'declined');
@@ -115,6 +140,6 @@ const denied = await request(assistant + '/chat', {
   method: 'POST', headers, body: JSON.stringify({ content: 'Do not send', channelId: 'chatgpt-plan' }),
 });
 assert.equal(denied.status, 409);
-console.log('ChatGPT plan mock passed: sign-in, refresh, model picker, default and explicit model selection, mail tool, streaming, and disconnect.');
+console.log('OAuth mock passed: default Gmail client, saved override, optional secret, and ChatGPT sign-in, model selection, tool streaming and disconnect.');
 clearTimeout(watchdog);
 JS

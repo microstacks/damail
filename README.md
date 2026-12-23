@@ -14,7 +14,7 @@ DaMail
 ## Deploy
 
 Use Microstacks v0.6.1-alpha or newer on a single-node Linux runtime or on
-an Apple Silicon Mac with Sandbox. Leave local port 8787 free. The images
+an Apple Silicon Mac with Sandbox. Leave `127.0.0.1:80` free. The images
 support Linux AMD64 and ARM64.
 
 ```sh
@@ -23,17 +23,19 @@ stack deploy github.com/microstacks/damail 127.0.0.1
 
 From a local checkout, run `stack deploy --stack "$PWD" damail 127.0.0.1`.
 
-Open <http://127.0.0.1:8787> on the machine running the stack and create the
-local administrator. Use that exact origin for sign-in, not `localhost`, a
-`.local` alias, or a public bind: the callback uses the same DaMail session
-cookie. Keep ports 5432 and 7373 private. PostgreSQL state, the database
+Open <http://127.0.0.1> on the machine running the stack and create the local
+administrator. Pass `127.0.0.1` explicitly rather than letting Stack assign a
+hashed loopback IP. ChatGPT requires the literal `127.0.0.1` callback, and
+DaMail requires the browser's session cookie when the callback arrives. Do not
+use a `.local` alias, `localhost`, or a public bind. Keep ports 5432 and 7373
+private. PostgreSQL state, the database
 credential, and DaMail's files and encryption key use three separate volumes;
 back them up together.
 
 To verify the local route:
 
 ```sh
-curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS http://127.0.0.1/healthz
 ```
 
 ## Connect ChatGPT
@@ -53,6 +55,14 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
 
 ## Connect Gmail
 
+The Stack supplies a default Google Desktop client ID. Go to **Settings →
+Mail accounts → Add account → OAuth2**, choose Google, and approve access in
+the browser. Google consent, test-user restrictions, and verification still
+apply. No client secret is included. If Google requires one for your client,
+enter it in **Settings → OAuth apps → Google**.
+
+### Use a different Google client
+
 1. In [Google Auth Platform](https://console.cloud.google.com/auth/overview),
    configure **Branding** and **Audience**. If using external **Testing**, add
    your mailbox under **Test users**.
@@ -60,12 +70,13 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
    needs for [Gmail IMAP and SMTP](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol#oauth_20_scopes).
 3. In **Clients**, create an OAuth client of type **Desktop app**. DaMail
    sends the loopback callback
-   `http://127.0.0.1:8787/api/oauth/google/callback`; desktop clients do not
+   `http://127.0.0.1/api/oauth/google/callback`; desktop clients do not
    have a web redirect allowlist field.
 4. In DaMail, open **Settings → OAuth apps → Google** and save the client ID.
-   Leave the secret blank for a client that accepts secretless exchange. If
-   Google requires the desktop credential for token exchange, enter it in
-   DaMail only. Do not put it in this repo or an image.
+   A saved client ID overrides the stack default. Google documents the secret
+   as optional for desktop PKCE. If Google rejects the token exchange because
+   the secret is missing, enter the secret for that client in DaMail only.
+   Do not put it in this repo or an image.
 
 Google's consent, test-user restrictions and applicable verification still
 apply. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
@@ -81,7 +92,7 @@ apply. See [Google's desktop OAuth guide](https://developers.google.com/identity
 
    ```json
    "publicClient": {
-     "redirectUris": ["http://127.0.0.1:8787/api/oauth/microsoft/callback"]
+     "redirectUris": ["http://127.0.0.1/api/oauth/microsoft/callback"]
    }
    ```
 
@@ -102,8 +113,9 @@ configure Telegram, Teams or WhatsApp.
 ## Build
 
 The image uses [DaMail](https://github.com/gopkg-dev/damail), MIT licensed,
-at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch makes mailbox
-OAuth secrets optional and adds the ChatGPT plan provider for the assistant.
+at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch adds a default
+Google OAuth client setting, makes mailbox OAuth secrets optional, and adds
+the ChatGPT plan provider for the assistant.
 
 ```sh
 PATCH="$PWD/damail.patch"
@@ -111,12 +123,13 @@ git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
-  -t microstacks/damail:cb7f52c-chatgpt-plan-v2 /tmp/damail-upstream
+  -t microstacks/damail:cb7f52c-gmail-default-v1 /tmp/damail-upstream
 ```
 
-The mocked provider test exercises the callback and an assistant tool round
-trip without sending any mail content or credentials to OpenAI:
+The mocked provider test exercises the Gmail default and override, plus the
+ChatGPT callback and an assistant tool round trip, without reaching either
+provider or connecting to a mailbox:
 
 ```sh
-bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-chatgpt-plan-v2
+bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-gmail-default-v1
 ```

@@ -26,6 +26,18 @@ function stream(events) {
 // Never forward a smoke test request to a real identity or inference provider.
 globalThis.fetch = async (resource, options) => {
   const request = new Request(resource, options);
+  if (request.url === 'https://oauth2.googleapis.com/token') {
+    const input = new URLSearchParams(await request.text());
+    assert.equal(input.get('grant_type'), 'authorization_code');
+    assert.equal(input.get('redirect_uri'), process.env.PUBLIC_URL + '/api/oauth/google/callback');
+    assert(input.get('code_verifier')?.length >= 43);
+    const code = input.get('code');
+    assert(['default-client', 'with-secret', 'without-secret'].includes(code));
+    assert.equal(input.get('client_id'), code === 'default-client' ? 'google-default-client' : 'google-smoke-client');
+    assert.equal(input.get('client_secret'), code === 'with-secret' ? 'test-only-client-secret' : null);
+    // Stop at the exchange so the test never starts an IMAP connection.
+    return Response.json({ error: 'exchange_fixture_' + code }, { status: 400 });
+  }
   if (request.url === issuer + '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
   if (request.url === issuer + '/api/accounts/oauth/token') {
     const input = new URLSearchParams(await request.text());
