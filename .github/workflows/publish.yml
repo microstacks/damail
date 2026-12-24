@@ -1,6 +1,9 @@
 name: Publish DaMail image
 
 on:
+  push:
+    branches: [workos-pipes]
+    paths: [.github/workflows/publish.yml, '*.patch']
   workflow_dispatch:
     inputs:
       pin_stack:
@@ -53,7 +56,7 @@ jobs:
           git init --quiet "$source"
           git -C "$source" fetch --depth=1 https://github.com/gopkg-dev/damail.git "$UPSTREAM_REV"
           git -C "$source" checkout --detach FETCH_HEAD
-          for patch in damail.patch workos-device.patch codex-device.patch; do
+          for patch in damail.patch workos-device.patch codex-device.patch workos-pipes.patch; do
             git -C "$source" apply "$PWD/$patch"
           done
           docker buildx create --driver docker-container --use
@@ -99,7 +102,7 @@ jobs:
           printf 'Published `%s` for AMD64 and ARM64.\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
 
   pin:
-    if: inputs.pin_stack
+    if: github.event_name == 'push' || inputs.pin_stack
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -110,11 +113,22 @@ jobs:
       - name: Pin the published DaMail image
         env:
           PINNED_IMAGE: ${{ needs.publish.outputs.image }}
+          PIPES_ORIGIN: ${{ vars.DAMAIL_WORKOS_PIPES_ORIGIN || (github.ref_name == 'workos-pipes' && 'https://stackhub-oauth.onrender.com') || '' }}
         run: |
           [[ "$PINNED_IMAGE" =~ ^microstacks/damail@sha256:[0-9a-f]{64}$ ]]
           hash=$(python3 -c 'import hashlib, sys; print(hashlib.md5(("/" + sys.argv[1]).encode()).hexdigest())' "$PINNED_IMAGE")
-          jq --arg pin "$PINNED_IMAGE" --arg hash "$hash" \
-            '.image.name = $pin | .hash = $hash' .block > "$RUNNER_TEMP/block.json"
+          origin=${PIPES_ORIGIN%/}
+          if [[ -n "$origin" ]]; then
+            [[ "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]
+            curl -fsS --proto '=https' --retry 2 --max-time 65 "$origin/api/damail/gmail/health" |
+              jq -e '.ok == true and .provider == "workos-pipes"' >/dev/null
+          fi
+          jq --arg pin "$PINNED_IMAGE" --arg hash "$hash" --arg pipes "$origin" \
+            '.image.name = $pin | .hash = $hash |
+             if $pipes == "" then . else
+               .env |= (map(select(.key != "DAMAIL_WORKOS_PIPES_ORIGIN")) +
+                 [{key: "DAMAIL_WORKOS_PIPES_ORIGIN", value: $pipes}])
+             end' .block > "$RUNNER_TEMP/block.json"
           mv "$RUNNER_TEMP/block.json" .block
           if ! git diff --quiet -- .block; then
             git config user.name 'github-actions[bot]'
@@ -123,5 +137,5 @@ jobs:
             git commit -m 'Pin the published DaMail image'
             git push origin "HEAD:$GITHUB_REF"
           fi
-          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s"`\n' \
+          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" 127.0.0.1`\n' \
             "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

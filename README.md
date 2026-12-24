@@ -62,6 +62,9 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
 
 ## Connect Gmail
 
+For a StackHub deployment, [Gmail through WorkOS Pipes](docs/workos-pipes-gmail.md)
+keeps Google's client secret out of DaMail. It is separate from StackHub sign-in.
+
 The Stack supplies a default Google Desktop client ID. Go to **Settings →
 Mail accounts → Add account → OAuth2**, choose Google, and approve access in
 the browser. Google consent, test-user restrictions, and verification still
