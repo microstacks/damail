@@ -1,0 +1,51 @@
+name: DaMail CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: damail-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
+  IMAGE: damail-ci:smoke
+  DAMAIL_DOCKER_CONTEXT: default
+
+jobs:
+  smoke:
+    name: Build and smoke test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Build patched DaMail image locally
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          source="$RUNNER_TEMP/damail-source"
+          git init --quiet "$source"
+          git -C "$source" fetch --depth=1 https://github.com/gopkg-dev/damail.git "$UPSTREAM_REV"
+          git -C "$source" checkout --detach FETCH_HEAD
+          for patch in damail.patch workos-device.patch codex-device.patch; do
+            git -C "$source" apply "$PWD/$patch"
+          done
+          docker buildx build --platform "linux/$ARCH" --load --tag "$IMAGE" "$source"
+      - name: Smoke test Codex device login and chat
+        run: sh tests/codex-device.smoke.sh "$IMAGE"
+      - name: Smoke test Gmail, Outlook and ChatGPT callbacks
+        run: bash tests/chatgpt-plan.smoke.sh "$IMAGE"
