@@ -38,6 +38,12 @@ To verify the local route:
 curl -fsS http://127.0.0.1/healthz
 ```
 
+## Sign in with StackHub
+
+The pinned image includes [StackHub device sign-in](docs/workos-device.md)
+using a public WorkOS Staging client. It is separate from
+**Connect Gmail**, Outlook, and the ChatGPT plan.
+
 ## Connect ChatGPT
 
 Open **Models → ChatGPT plan → Continue with ChatGPT**. In the browser,
@@ -81,6 +87,21 @@ enter it in **Settings → OAuth apps → Google**.
 Google's consent, test-user restrictions and applicable verification still
 apply. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
 
+### Use the StackHub broker
+
+On a broker-enabled DaMail build, set the root block environment variable
+`DAMAIL_GOOGLE_BROKER_URL=https://auth.stackhub.cloud` (or your own HTTPS
+broker origin). This is off by default. The broker must run a DaMail-capable
+build configured with a separate Google Web OAuth client for DaMail's full
+mail scope. See the [StackHub OAuth Broker](https://github.com/Stackhub-cloud/oauth-broker)
+for the broker host configuration and test-user setup.
+
+New Gmail connections use the broker for consent and token refresh. Mail still
+travels directly between DaMail and Google over IMAP and SMTP. No shared Google
+secret goes into the DaMail deployment. Existing direct connections retain
+their credentials. If a broker is unavailable, the UI and cached mail remain
+available; live mail for broker-linked accounts can pause when tokens expire.
+
 ## Connect Outlook
 
 1. In [Microsoft Entra](https://entra.microsoft.com/), open **App registrations
@@ -113,17 +134,18 @@ configure Telegram, Teams or WhatsApp.
 ## Build
 
 The image uses [DaMail](https://github.com/gopkg-dev/damail), MIT licensed,
-at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch adds a default
-Google OAuth client setting, makes mailbox OAuth secrets optional, and adds
-the ChatGPT plan provider for the assistant.
+at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch adds direct and
+brokered Gmail OAuth options and the ChatGPT plan provider for the assistant.
 
 ```sh
 PATCH="$PWD/damail.patch"
+WORKOS_PATCH="$PWD/workos-device.patch"
 git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
+git -C /tmp/damail-upstream apply "$WORKOS_PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
-  -t microstacks/damail:cb7f52c-gmail-default-v1 /tmp/damail-upstream
+  -t microstacks/damail:cb7f52c-workos-device-v1 /tmp/damail-upstream
 ```
 
 The mocked provider test exercises the Gmail default and override, plus the
@@ -131,5 +153,12 @@ ChatGPT callback and an assistant tool round trip, without reaching either
 provider or connecting to a mailbox:
 
 ```sh
-bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-gmail-default-v1
+bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-workos-device-v1
+```
+
+To exercise broker mode, build the patched DaMail source as a test image and
+pass the DaMail-enabled broker source checkout to the isolated test:
+
+```sh
+bash tests/google-broker.smoke.sh microstacks/damail:google-broker-test /path/to/oauth-broker/server.mjs
 ```

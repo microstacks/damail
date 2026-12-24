@@ -1,0 +1,871 @@
+diff --git a/.env.example b/.env.example
+index 5d0bff4..c325b7a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,6 +8,9 @@ MASTER_KEY=
+ POSTGRES_PASSWORD=change-me
+ # 对外访问地址；通过 HTTPS 访问时 COOKIE_SECURE 设为 true
+ PUBLIC_URL=http://localhost:8787
++# Optional public WorkOS Connect device sign-in. PUBLIC_URL must use 127.0.0.1.
++# DAMAIL_WORKOS_ISSUER=https://example-staging.authkit.app
++# DAMAIL_WORKOS_CLIENT_ID=client_example
+ COOKIE_SECURE=false
+ 
+ # Docker 端口映射和镜像版本，默认 127.0.0.1:8787、latest
+diff --git a/server/src/api/auth.ts b/server/src/api/auth.ts
+index b705a42..86e73f2 100644
+--- a/server/src/api/auth.ts
++++ b/server/src/api/auth.ts
+@@ -7,6 +7,7 @@ import { users } from '../db/schema.js';
+ import { audit, requestIp } from '../lib/audit.js';
+ import { hashPassword, verifyPassword } from '../lib/crypto.js';
+ import { isLocale, L, normalizeLocale, rememberUserLocale, t, type Locale } from '../i18n/index.js';
++import { getWorkosDeviceStatus, workosDeviceRoutes } from './workos-device.js';
+ 
+ const credentials = z.object({
+   username: z.string().trim().min(1).max(64),
+@@ -95,11 +96,17 @@ function attemptSucceeded(keys: string[]) {
+ }
+ 
+ export const authRoutes = new Hono<AppEnv>()
++  .route('/workos/device', workosDeviceRoutes(async (c, owner, password) => {
++    const keys = attemptKeys(c, { userId: owner.id });
++    if (!tryBeginAttempt(keys) || !(await verifyPassword(password, owner.passwordHash))) return false;
++    attemptSucceeded(keys);
++    return true;
++  }))
+   .get('/status', async (c) => {
+     const [{ count }] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
+     const uid = await readSession(c);
+     const user = uid ? await db.query.users.findFirst({ where: eq(users.id, uid) }) : null;
+-    return c.json({ needsSetup: count === 0, user: user ? publicUser(user) : null });
++    return c.json({ needsSetup: count === 0, user: user ? publicUser(user) : null, ...await getWorkosDeviceStatus(user?.id ?? null, count === 0) });
+   })
+   .post('/setup', async (c) => {
+     const body = credentials.safeParse(await c.req.json().catch(() => ({})));
+diff --git a/server/src/api/workos-device.ts b/server/src/api/workos-device.ts
+new file mode 100644
+index 0000000..03e32da
+--- /dev/null
++++ b/server/src/api/workos-device.ts
+@@ -0,0 +1,204 @@
++import { randomBytes } from 'node:crypto';
++import { eq, sql } from 'drizzle-orm';
++import { Hono, type Context } from 'hono';
++import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
++import { z } from 'zod';
++import { issueSession, readSession, sessionBinding, type AppEnv } from '../auth/index.js';
++import { createWorkosDeviceClient, workosDeviceConfig } from '../auth/workos-device.js';
++import { config } from '../config.js';
++import { db } from '../db/index.js';
++import { settings, users } from '../db/schema.js';
++import { isLocale, rememberUserLocale, t } from '../i18n/index.js';
++import { audit } from '../lib/audit.js';
++import { hashPassword, sha256 } from '../lib/crypto.js';
++
++const setup = workosDeviceConfig(process.env.DAMAIL_WORKOS_ISSUER, process.env.DAMAIL_WORKOS_CLIENT_ID, config.publicUrl);
++const ownerKey = 'auth.workos.device.owner';
++const ownerSchema = z.object({ userId: z.number().int().positive(), issuer: z.url(), subject: z.string().min(1) });
++const startSchema = z.discriminatedUnion('mode', [
++  z.object({ mode: z.literal('sign-in'), locale: z.string().optional() }).strict(),
++  z.object({ mode: z.literal('link'), password: z.string().min(1).max(200) }).strict(),
++]);
++const attemptSchema = z.object({ attemptId: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
++const cookie = { name: 'dm_stackhub_device', path: '/api/auth/workos/device' };
++
++export async function getWorkosDeviceStatus(uid: number | null, needsSetup: boolean) {
++  if (!setup) return { workosSignIn: false, workosLink: false, workosLinked: false };
++  const owner = await readOwner();
++  return {
++    workosSignIn: uid === null && (needsSetup || owner?.issuer === setup.issuer),
++    workosLink: uid !== null && !owner,
++    workosLinked: uid !== null && owner?.issuer === setup.issuer && owner.userId === uid,
++  };
++}
++
++type LocalOwner = { userId: number; sessionEpoch: number; binding: string };
++type Operation = { kind: 'create'; locale: string } | { kind: 'sign-in' } | { kind: 'link'; owner: LocalOwner };
++type Attempt = {
++  operation: Operation; deviceCode: string; expiresAt: number; nextPoll: number; interval: number; pending: boolean;
++};
++
++export function workosDeviceRoutes(verifyOwner: (c: Context, user: typeof users.$inferSelect, password: string) => Promise<boolean>) {
++  const routes = new Hono<AppEnv>();
++  if (!setup) return routes;
++  const { origin, issuer } = setup;
++  const client = createWorkosDeviceClient(setup);
++  const pending = new Map<string, Attempt>();
++  let starting = 0;
++
++  routes.use('*', async (c, next) => {
++    c.header('Cache-Control', 'no-store');
++    if (c.req.header('Origin') !== origin || c.req.header('x-damail') !== '1') return c.json({ error: 'Forbidden' }, 403);
++    await next();
++  });
++
++  routes.post('/start', async (c) => {
++    const body = startSchema.parse(await c.req.json().catch(() => null));
++    const uid = await readSession(c);
++    const owner = await readOwner();
++    let operation: Operation;
++    if (body.mode === 'link') {
++      const binding = sessionBinding(c);
++      if (owner || uid === null || !binding) return c.json({ error: 'Sign in as the local owner to link StackHub.' }, 403);
++      const user = await db.query.users.findFirst({ where: eq(users.id, uid) });
++      if (!user || !await verifyOwner(c, user, body.password)) return c.json({ error: t().common.auth.wrongCurrentPassword }, 401);
++      operation = { kind: 'link', owner: { userId: user.id, sessionEpoch: user.sessionEpoch, binding } };
++    } else {
++      if (uid !== null) return c.json({ error: 'Sign out of DaMail before signing in again.' }, 409);
++      if (owner?.issuer === issuer) operation = { kind: 'sign-in' };
++      else if (!owner && !await db.$count(users)) operation = { kind: 'create', locale: isLocale(body.locale) ? body.locale : 'en' };
++      else return c.json({ error: 'The local owner must link StackHub in DaMail first.' }, 409);
++    }
++
++    const now = Date.now();
++    for (const [key, attempt] of pending) if (attempt.expiresAt <= now) pending.delete(key);
++    const previous = attemptForRequest(c);
++    if (previous) pending.delete(previous);
++    if (pending.size + starting >= 64) return c.json({ error: 'Too many pending sign-ins. Try again shortly.' }, 429);
++
++    starting++;
++    try {
++      const { deviceCode, userCode, verificationUrl, expiresIn, interval } = await client.start();
++      const nonce = randomBytes(32).toString('base64url');
++      const attemptId = sha256(nonce);
++      pending.set(attemptId, {
++        operation, deviceCode, expiresAt: Date.now() + expiresIn * 1000, nextPoll: Date.now() + interval * 1000, interval, pending: false,
++      });
++      setCookie(c, cookie.name, nonce, {
++        path: cookie.path, maxAge: expiresIn, httpOnly: true, sameSite: 'Strict', secure: config.cookieSecure,
++      });
++      return c.json({ attemptId, userCode, verificationUrl, expiresIn, retryAfter: interval });
++    } catch {
++      return c.json({ error: 'StackHub sign-in is unavailable.' }, 502);
++    } finally {
++      starting--;
++    }
++  });
++
++  routes.post('/cancel', async (c) => {
++    const { attemptId } = attemptSchema.parse(await c.req.json().catch(() => null));
++    if (attemptForRequest(c) === attemptId) {
++      pending.delete(attemptId);
++      deleteCookie(c, cookie.name, { path: cookie.path });
++    }
++    return c.json({ status: 'cancelled' });
++  });
++
++  routes.post('/poll', async (c) => {
++    const { attemptId } = attemptSchema.parse(await c.req.json().catch(() => null));
++    if (attemptForRequest(c) !== attemptId) return c.json({ status: 'expired' });
++    const attempt = pending.get(attemptId);
++    if (!attempt || attempt.expiresAt <= Date.now()) {
++      pending.delete(attemptId);
++      return c.json({ status: 'expired' });
++    }
++    if (attempt.pending || attempt.nextPoll > Date.now()) {
++      return c.json({ status: 'pending', retryAfter: Math.max(1, Math.ceil((attempt.nextPoll - Date.now()) / 1000)) });
++    }
++
++    const { operation } = attempt;
++    attempt.pending = true;
++    try {
++      if (!await sameLocalSession(c, operation)) {
++        pending.delete(attemptId);
++        return c.json({ status: 'session-changed' });
++      }
++      const approval = await client.poll(attempt.deviceCode);
++      if (pending.get(attemptId) !== attempt || attempt.expiresAt <= Date.now()) {
++        pending.delete(attemptId);
++        return c.json({ status: 'expired' });
++      }
++      if (approval.status === 'pending' || approval.status === 'slow-down') {
++        if (approval.status === 'slow-down') attempt.interval += 5;
++        attempt.nextPoll = Date.now() + attempt.interval * 1000;
++        return c.json({ status: 'pending', retryAfter: attempt.interval });
++      }
++      pending.delete(attemptId);
++      deleteCookie(c, cookie.name, { path: cookie.path });
++      if (approval.status !== 'approved') return c.json({ status: approval.status });
++      if (!await sameLocalSession(c, operation)) return c.json({ status: 'session-changed' });
++
++      const user = await acceptOwner(operation, issuer, approval.subject, approval.email);
++      if (!user) return c.json({ status: 'owner-mismatch' });
++      if (operation.kind === 'link') {
++        audit(`user:${user.id}`, 'auth.workos_link');
++        return c.json({ status: 'linked' });
++      }
++      if (!await issueSession(c, user)) return c.json({ status: 'session-changed' });
++      if (isLocale(user.locale)) await rememberUserLocale(user.id, user.locale);
++      audit(`user:${user.id}`, 'auth.workos_login');
++      return c.json({ status: 'signed-in', id: user.id });
++    } catch {
++      pending.delete(attemptId);
++      return c.json({ status: 'failed' });
++    } finally {
++      attempt.pending = false;
++    }
++  });
++  return routes;
++}
++
++async function acceptOwner(operation: Operation, issuer: string, subject: string, email: string) {
++  if (operation.kind === 'sign-in') {
++    const owner = await readOwner();
++    if (owner?.issuer !== issuer || owner.subject !== subject) return null;
++    return db.query.users.findFirst({ where: eq(users.id, owner.userId) });
++  }
++  // Use the same lock as password setup, so the two bootstrap paths cannot both create an owner.
++  const passwordHash = operation.kind === 'create' ? await hashPassword(randomBytes(32).toString('base64url')) : undefined;
++  return db.transaction(async (tx) => {
++    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('damail:setup'))`);
++    if (await tx.query.settings.findFirst({ where: eq(settings.key, ownerKey) })) return null;
++    let owner;
++    if (operation.kind === 'link') {
++      const [user] = await tx.select().from(users).where(eq(users.id, operation.owner.userId)).for('update');
++      if (!user || user.sessionEpoch !== operation.owner.sessionEpoch || await tx.$count(users) !== 1) return null;
++      owner = user;
++    } else {
++      if (await tx.$count(users) || !passwordHash) return null;
++      [owner] = await tx.insert(users).values({
++        username: email.split('@')[0]!.slice(0, 64),
++        passwordHash,
++        locale: operation.locale,
++      }).returning();
++    }
++    if (!owner) return null;
++    await tx.insert(settings).values({ key: ownerKey, value: { userId: owner.id, issuer, subject } });
++    return owner;
++  });
++}
++
++async function readOwner() {
++  const setting = await db.query.settings.findFirst({ where: eq(settings.key, ownerKey) });
++  return setting ? ownerSchema.parse(setting.value) : null;
++}
++
++function attemptForRequest(c: Context) {
++  const nonce = getCookie(c, cookie.name);
++  return nonce && /^[A-Za-z0-9_-]{43}$/.test(nonce) ? sha256(nonce) : null;
++}
++
++async function sameLocalSession(c: Context, operation: Operation) {
++  const uid = await readSession(c);
++  return operation.kind === 'link' ? uid === operation.owner.userId && sessionBinding(c) === operation.owner.binding : uid === null;
++}
+diff --git a/server/src/auth/index.ts b/server/src/auth/index.ts
+index 352061b..1769ab0 100644
+--- a/server/src/auth/index.ts
++++ b/server/src/auth/index.ts
+@@ -84,6 +84,11 @@ export function clearSession(c: Context) {
+   deleteCookie(c, COOKIE, { path: '/' });
+ }
+ 
++export function sessionBinding(c: Context) {
++  const cookie = getCookie(c, COOKIE);
++  return cookie ? sha256(cookie) : null;
++}
++
+ /** 让这个用户已签发的所有会话失效（退出登录时调用），只删 cookie 挡不住被复制走的会话 */
+ export async function revokeSessions(userId: number) {
+   const [user] = await db
+diff --git a/server/src/auth/workos-device.ts b/server/src/auth/workos-device.ts
+new file mode 100644
+index 0000000..ca24499
+--- /dev/null
++++ b/server/src/auth/workos-device.ts
+@@ -0,0 +1,87 @@
++import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
++import { z } from 'zod';
++
++const deviceResponse = z.object({
++  device_code: z.string().min(1).max(4096),
++  user_code: z.string().min(1).max(40),
++  verification_uri: z.url(),
++  expires_in: z.number().int().positive(),
++  interval: z.number().int().min(1).max(60).default(5),
++});
++
++export function workosDeviceConfig(issuer: string | undefined, clientId: string | undefined, publicUrl: string) {
++  if (!issuer && !clientId) return null;
++  const url = issuer && URL.parse(issuer);
++  if (!url || url.protocol !== 'https:' || url.username || url.password ||
++      url.pathname !== '/' || url.search || url.hash ||
++      !clientId || !/^client_[a-z0-9]{4,128}$/i.test(clientId)) {
++    throw new Error('Set a WorkOS AuthKit HTTPS origin and a public Connect client ID.');
++  }
++  const local = new URL(publicUrl);
++  if (local.hostname !== '127.0.0.1' || local.username || local.password ||
++      local.pathname !== '/' || local.search || local.hash || !['http:', 'https:'].includes(local.protocol)) {
++    throw new Error('StackHub device sign-in requires a loopback DaMail PUBLIC_URL on 127.0.0.1.');
++  }
++  return { issuer: url.origin, clientId, origin: local.origin };
++}
++
++export function createWorkosDeviceClient(
++  { issuer, clientId }: NonNullable<ReturnType<typeof workosDeviceConfig>>,
++  fetcher: typeof fetch = fetch,
++) {
++  const keys = createRemoteJWKSet(new URL('/oauth2/jwks', issuer), { [customFetch]: fetcher });
++  return {
++    async start() {
++      const { response, body } = await post('/oauth2/device_authorization', { scope: 'openid profile email' });
++      if (!response.ok) throw new Error('WorkOS device authorization failed.');
++      const data = deviceResponse.parse(body);
++      const url = new URL(data.verification_uri);
++      if (url.origin !== issuer || url.username || url.password || url.hash) throw new Error('Unexpected WorkOS verification URL.');
++      return {
++        deviceCode: data.device_code,
++        userCode: data.user_code,
++        verificationUrl: url.href,
++        expiresIn: Math.min(data.expires_in, 600),
++        interval: data.interval,
++      };
++    },
++    async poll(deviceCode: string) {
++      const { response, body } = await post('/oauth2/token', {
++        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
++        device_code: deviceCode,
++      });
++      if (!response.ok) {
++        const error = z.object({ error: z.string() }).safeParse(body).data?.error;
++        if (error === 'access_denied') return { status: 'denied' } as const;
++        if (error === 'expired_token') return { status: 'expired' } as const;
++        if (error === 'authorization_pending') return { status: 'pending' } as const;
++        if (error === 'slow_down' || response.status === 429 || response.status >= 500) return { status: 'slow-down' } as const;
++        throw new Error('WorkOS device approval failed.');
++      }
++      const { id_token } = z.object({ id_token: z.string().min(1).max(16_384) }).parse(body);
++      const { payload } = await jwtVerify(id_token, keys, {
++        issuer, audience: clientId, algorithms: ['RS256'], requiredClaims: ['sub', 'iat', 'exp'],
++      });
++      if ((payload.azp !== undefined || (Array.isArray(payload.aud) && payload.aud.length > 1)) && payload.azp !== clientId) {
++        throw new Error('Unexpected WorkOS authorized party.');
++      }
++      const { sub, email } = z.object({
++        sub: z.string().min(1).max(255),
++        email: z.email().max(254),
++        email_verified: z.literal(true),
++      }).parse(payload);
++      return { status: 'approved', subject: sub, email } as const;
++    },
++  };
++
++  async function post(path: string, data: Record<string, string>) {
++    const response = await fetcher(new URL(path, issuer), {
++      method: 'POST',
++      headers: { Accept: 'application/json' },
++      body: new URLSearchParams({ client_id: clientId, ...data }),
++      redirect: 'error',
++      signal: AbortSignal.timeout(8000),
++    });
++    return { response, body: await response.json().catch(() => null) };
++  }
++}
+diff --git a/server/test/workos-device.test.ts b/server/test/workos-device.test.ts
+new file mode 100644
+index 0000000..d7860bd
+--- /dev/null
++++ b/server/test/workos-device.test.ts
+@@ -0,0 +1,182 @@
++import assert from 'node:assert/strict';
++import { randomBytes } from 'node:crypto';
++import { mkdtemp, rm } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { Hono } from 'hono';
++import { exportJWK, generateKeyPair, SignJWT } from 'jose';
++import pg from 'pg';
++import { workosDeviceConfig } from '../src/auth/workos-device.js';
++
++test('StackHub device login is restricted to loopback and public configuration', () => {
++  assert.equal(workosDeviceConfig(undefined, undefined, 'http://localhost'), null);
++  const issuer = 'https://stackhub-test.authkit.app';
++  assert.throws(() => workosDeviceConfig(issuer, 'client_test', 'https://damail.example.com'));
++  assert.throws(() => workosDeviceConfig('http://stackhub-test.authkit.app', 'client_test', 'http://127.0.0.1'));
++  assert.equal(workosDeviceConfig(issuer, 'client_test', 'http://127.0.0.1')?.origin, 'http://127.0.0.1');
++});
++
++test('device sign-in provisions or verifies one DaMail owner without touching mailbox access', async (t) => {
++  const base = 'http://127.0.0.1';
++  const issuer = 'https://stackhub-test.authkit.app';
++  const clientId = 'client_damail';
++  const seed = 'device-test-password';
++  const scope = 'openid profile email';
++  const databaseUrl = new URL(process.env.TEST_DATABASE_URL ?? 'postgres://damail:damail@127.0.0.1:55434/damail_test');
++  assert.match(databaseUrl.pathname, /test/i);
++  const admin = new pg.Client({ connectionString: databaseUrl.href });
++  await admin.connect();
++  const schema = `workos_${randomBytes(8).toString('hex')}`;
++  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'damail-workos-test-'));
++  let closePool: (() => Promise<void>) | undefined;
++  t.after(async () => {
++    await closePool?.();
++    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
++    await admin.end();
++    await rm(dataDir, { recursive: true, force: true });
++  });
++  // Only the real auth tables are needed; the test can run without a pgvector extension.
++  await admin.query(`
++    CREATE SCHEMA ${schema};
++    CREATE TABLE ${schema}.users (
++      id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
++      username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en',
++      mail_layout TEXT NOT NULL DEFAULT 'thread', session_epoch INTEGER NOT NULL DEFAULT 0,
++      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
++    );
++    CREATE TABLE ${schema}.settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
++    CREATE TABLE ${schema}.audit_logs (
++      id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
++      account_id INTEGER, target TEXT, detail JSONB, source TEXT, ip TEXT, user_agent TEXT,
++      status INTEGER, duration_ms INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
++    );
++  `);
++  databaseUrl.searchParams.set('options', `-c search_path=${schema}`);
++  Object.assign(process.env, {
++    DATABASE_URL: databaseUrl.href, PUBLIC_URL: base, DATA_DIR: dataDir, MASTER_KEY: randomBytes(32).toString('hex'),
++    DAMAIL_WORKOS_ISSUER: issuer, DAMAIL_WORKOS_CLIENT_ID: clientId,
++  });
++
++  const keys = await generateKeyPair('RS256', { extractable: true });
++  const jwk = { ...await exportJWK(keys.publicKey), kid: 'test-key', alg: 'RS256' };
++  let clock = Date.now();
++  t.mock.method(Date, 'now', () => clock);
++  let grant = 'authorization_pending';
++  let subject = 'user_owner';
++  let verified = true;
++  let polls = 0;
++  t.mock.method(globalThis, 'fetch', async (address: string | URL, init: RequestInit) => {
++    const url = new URL(address);
++    assert.equal(url.origin, issuer);
++    if (url.pathname === '/oauth2/jwks') return Response.json({ keys: [jwk] });
++    const data = new URLSearchParams(init.body as URLSearchParams);
++    assert(!data.has('client_secret') && !data.has('redirect_uri'));
++    assert.equal(data.get('client_id'), clientId);
++    if (url.pathname === '/oauth2/device_authorization') {
++      assert.equal(data.get('scope'), scope);
++      return Response.json({
++        device_code: 'not-sent-to-browser', user_code: 'ABCD-EFGH', expires_in: 300, interval: 5,
++        verification_uri: `${issuer}/device`,
++      });
++    }
++    assert.equal(url.pathname, '/oauth2/token');
++    assert.equal(data.get('device_code'), 'not-sent-to-browser');
++    polls++;
++    if (grant !== 'approved') return Response.json({ error: grant }, { status: 400 });
++    const token = await new SignJWT({ email: 'owner@example.test', email_verified: verified })
++      .setProtectedHeader({ alg: 'RS256', kid: 'test-key' })
++      .setIssuer(issuer).setAudience(clientId).setSubject(subject)
++      .setIssuedAt().setExpirationTime('5m').sign(keys.privateKey);
++    return Response.json({ id_token: token, access_token: 'not-retained', refresh_token: 'not-retained' });
++  });
++
++  const { authRoutes } = await import('../src/api/auth.js');
++  const { pool } = await import('../src/db/index.js');
++  closePool = () => pool.end();
++  const app = new Hono().route('/api/auth', authRoutes);
++  const cookie = (response: Response, name: string) =>
++    response.headers.getSetCookie().map((part) => part.split(';')[0]!).find((part) => part.startsWith(`${name}=`) && !part.endsWith('='));
++  const request = (resource: string, body?: unknown, cookies: (string | undefined)[] = [], origin = base) => app.request(
++    `${base}/api/auth/${resource}`,
++    {
++      method: body === undefined ? 'GET' : 'POST',
++      headers: { 'Content-Type': 'application/json', 'x-damail': '1', Origin: origin, Cookie: cookies.filter(Boolean).join('; ') },
++      body: body === undefined ? undefined : JSON.stringify(body),
++    },
++  );
++  async function start(mode = 'sign-in', password?: string, localSession?: string) {
++    const response = await request('workos/device/start', { mode, password }, [localSession]);
++    assert.equal(response.status, 200);
++    const body = await response.json();
++    const browser = cookie(response, 'dm_stackhub_device');
++    assert(browser);
++    assert.equal(body.userCode, 'ABCD-EFGH');
++    assert.equal(body.verificationUrl, `${issuer}/device`);
++    assert(!JSON.stringify(body).includes('not-sent-to-browser'));
++    return { attemptId: body.attemptId as string, browser };
++  }
++  const poll = (attempt: { attemptId: string; browser: string }, localSession?: string) =>
++    request('workos/device/poll', { attemptId: attempt.attemptId }, [attempt.browser, localSession]);
++
++  assert.equal((await request('workos/device/start', { mode: 'sign-in' }, [], 'https://untrusted.example')).status, 403);
++  const fresh = await start();
++  assert.equal((await (await request('workos/device/poll', { attemptId: fresh.attemptId })).json()).status, 'expired');
++  assert.equal((await (await poll(fresh)).json()).status, 'pending');
++  assert.equal(polls, 0);
++  clock += 5000;
++  grant = 'slow_down';
++  assert.deepEqual(await (await poll(fresh)).json(), { status: 'pending', retryAfter: 10 });
++  clock += 10000;
++  grant = 'approved';
++  const butWrongBrowser = await start();
++  const approval = await poll(fresh);
++  const session = cookie(approval, 'dm_session');
++  assert(session);
++  assert.equal((await approval.json()).status, 'signed-in');
++  const ownerStatus = await (await request('status', undefined, [session])).json();
++  assert.equal(ownerStatus.user.username, 'owner');
++  assert.equal(ownerStatus.workosLinked, true);
++  assert.equal((await (await poll(fresh)).json()).status, 'expired');
++  clock += 5000;
++  assert.equal((await (await poll(butWrongBrowser)).json()).status, 'owner-mismatch');
++  assert.equal((await admin.query(`SELECT count(*)::int AS count FROM ${schema}.users`)).rows[0].count, 1);
++  assert.doesNotMatch(JSON.stringify((await admin.query(`SELECT value FROM ${schema}.settings`)).rows), /not-retained/);
++
++  subject = 'user_wrong';
++  const outsider = await start();
++  clock += 5000;
++  const refused = await poll(outsider);
++  assert.equal(cookie(refused, 'dm_session'), undefined);
++  assert.equal((await refused.json()).status, 'owner-mismatch');
++  subject = 'user_owner';
++  verified = false;
++  const unverified = await start();
++  clock += 5000;
++  assert.equal((await (await poll(unverified)).json()).status, 'failed');
++  verified = true;
++
++  const cancelled = await start();
++  await request('workos/device/cancel', { attemptId: cancelled.attemptId }, [cancelled.browser]);
++  clock += 5000;
++  assert.equal((await (await poll(cancelled)).json()).status, 'expired');
++
++  await admin.query(`TRUNCATE TABLE ${schema}.settings, ${schema}.users`);
++  const passwordOwner = await request('setup', { username: 'existing', password: seed, locale: 'en' });
++  const passwordSession = cookie(passwordOwner, 'dm_session');
++  assert(passwordSession);
++  assert.equal((await (await request('status', undefined, [passwordSession])).json()).workosLink, true);
++  assert.equal((await request('workos/device/start', { mode: 'sign-in' })).status, 409);
++  assert.equal((await request('workos/device/start', { mode: 'link', password: 'wrong' }, [passwordSession])).status, 401);
++  const stolenAttempt = await start('link', seed, passwordSession);
++  clock += 5000;
++  assert.equal((await (await poll(stolenAttempt)).json()).status, 'session-changed');
++  const linked = await start('link', seed, passwordSession);
++  clock += 5000;
++  assert.equal((await (await poll(linked, passwordSession)).json()).status, 'linked');
++  const signIn = await start();
++  clock += 5000;
++  const signedIn = await poll(signIn);
++  assert.equal((await (await request('status', undefined, [cookie(signedIn, 'dm_session')])).json()).user.username, 'existing');
++  assert.equal((await request('login', { username: 'existing', password: seed })).status, 200);
++});
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+index f26cedf..ae59d26 100644
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -40,7 +40,7 @@ import { ChannelsPage } from './pages/ai/ChannelsPage';
+ import { DeliveriesPage } from './pages/notify/DeliveriesPage';
+ import { RulesPage } from './pages/ai/RulesPage';
+ 
+-type AuthStatus = { needsSetup: boolean; user: CurrentUser | null };
++type AuthStatus = { needsSetup: boolean; user: CurrentUser | null; workosSignIn?: boolean; workosLink?: boolean; workosLinked?: boolean };
+ 
+ export function App() {
+   const status = useQuery({ queryKey: ['auth'], queryFn: () => api<AuthStatus>('/api/auth/status') });
+@@ -69,7 +69,7 @@ export function App() {
+       </Flex>
+     );
+   }
+-  if (!status.data?.user) return <AuthPage mode={status.data?.needsSetup ? 'setup' : 'login'} />;
++  if (!status.data?.user) return <AuthPage mode={status.data?.needsSetup ? 'setup' : 'login'} workosSignIn={status.data?.workosSignIn} />;
+ 
+   return (
+     <Routes>
+@@ -80,7 +80,7 @@ export function App() {
+       <Route path="/ai/channels" element={<Navigate to="/notify/channels" replace />} />
+       <Route path="/settings/rules" element={<Navigate to="/ai/rules" replace />} />
+       <Route path="/settings/audit" element={<Navigate to="/audit" replace />} />
+-      <Route element={<AppLayout userId={status.data.user.id} username={status.data.user.username} />}>
++      <Route element={<AppLayout userId={status.data.user.id} username={status.data.user.username} workosLink={status.data.workosLink} workosLinked={status.data.workosLinked} />}>
+         <Route path="/" element={<OverviewPage username={status.data.user.username} />} />
+         <Route path="/mail" element={<MailPage user={status.data.user} />} />
+         <Route path="/outbox" element={<OutboxPage />} />
+diff --git a/web/src/components/AccountSettings.tsx b/web/src/components/AccountSettings.tsx
+index 198fc5f..0bb381b 100644
+--- a/web/src/components/AccountSettings.tsx
++++ b/web/src/components/AccountSettings.tsx
+@@ -1,20 +1,25 @@
+ import { useQueryClient } from '@tanstack/react-query';
+-import { App, Form, Input, Modal } from 'antd';
++import { App, Form, Input, Modal, Typography } from 'antd';
+ import { useState } from 'react';
+ import { api } from '../api';
+-import { t } from '../i18n';
++import { t, useLocale } from '../i18n';
+ import { horizontalForm, tip } from '../lib/form';
++import { StackHubDeviceSignIn } from './StackHubDeviceSignIn';
+ 
+ type Values = { username: string; currentPassword: string; newPassword?: string; confirmPassword?: string };
+ 
+ /** 修改登录用户名 / 密码。改密码后其他设备上的登录会失效 */
+-export function AccountSettingsModal({ open, username, onClose }: { open: boolean; username: string; onClose: () => void }) {
++export function AccountSettingsModal({ open, username, onClose, workosLink, workosLinked }: {
++  open: boolean; username: string; onClose: () => void; workosLink?: boolean; workosLinked?: boolean;
++}) {
+   const { message } = App.useApp();
++  const locale = useLocale();
+   const qc = useQueryClient();
+   const [form] = Form.useForm<Values>();
+   const [saving, setSaving] = useState(false);
+   const nextName = (Form.useWatch('username', form) ?? username).trim();
+   const newPassword = Form.useWatch('newPassword', form);
++  const currentPassword = Form.useWatch('currentPassword', form);
+   // 没有改动时保存按钮不可点
+   const dirty = Boolean(newPassword) || (nextName !== '' && nextName !== username);
+ 
+@@ -91,6 +96,12 @@ export function AccountSettingsModal({ open, username, onClose }: { open: boolea
+         {/* 输入框里按回车直接保存 */}
+         <button type="submit" hidden />
+       </Form>
++      {open && workosLink && <StackHubDeviceSignIn mode="link" password={currentPassword} disabled={saving} />}
++      {workosLinked && (
++        <Typography.Text type="success" role="status">
++          {locale === 'zh-CN' ? '已关联 StackHub 登录。' : 'StackHub sign-in linked.'}
++        </Typography.Text>
++      )}
+     </Modal>
+   );
+ }
+diff --git a/web/src/components/AppLayout.tsx b/web/src/components/AppLayout.tsx
+index 0e086d1..a7f8f85 100644
+--- a/web/src/components/AppLayout.tsx
++++ b/web/src/components/AppLayout.tsx
+@@ -216,15 +216,17 @@ const STATUS_TOKEN: Record<Exclude<AccountSummary['status'], 'idle'>, 'colorPrim
+   disabled: 'colorTextQuaternary',
+ };
+ 
+-export function AppLayout({ username, userId }: { username: string; userId: number }) {
++type ShellProps = { username: string; userId: number; workosLink?: boolean; workosLinked?: boolean };
++
++export function AppLayout({ username, userId, workosLink, workosLinked }: ShellProps) {
+   return (
+     <ComposeProvider>
+-      <Shell userId={userId} username={username} />
++      <Shell userId={userId} username={username} workosLink={workosLink} workosLinked={workosLinked} />
+     </ComposeProvider>
+   );
+ }
+ 
+-function Shell({ username, userId }: { username: string; userId: number }) {
++function Shell({ username, userId, workosLink, workosLinked }: ShellProps) {
+   useLiveEvents(userId);
+   const compose = useCompose();
+   const pending = usePendingDrafts();
+@@ -1422,7 +1424,7 @@ function Shell({ username, userId }: { username: string; userId: number }) {
+       </Layout.Content>
+       <Assistant open={assistantOpen} expanded={assistantExpanded} username={username} onClose={() => setAssistantOpen(false)} onExpand={expandAssistant} />
+       <NavContextMenu target={navMenu} onClose={closeNavMenu} />
+-      <AccountSettingsModal open={settingsOpen} username={username} onClose={() => setSettingsOpen(false)} />
++      <AccountSettingsModal open={settingsOpen} username={username} workosLink={workosLink} workosLinked={workosLinked} onClose={() => setSettingsOpen(false)} />
+     </Layout>
+   );
+ }
+diff --git a/web/src/components/StackHubDeviceSignIn.tsx b/web/src/components/StackHubDeviceSignIn.tsx
+new file mode 100644
+index 0000000..3459c8b
+--- /dev/null
++++ b/web/src/components/StackHubDeviceSignIn.tsx
+@@ -0,0 +1,136 @@
++import { ExportOutlined } from '@ant-design/icons';
++import { useQueryClient } from '@tanstack/react-query';
++import { Button, Flex, Typography } from 'antd';
++import { useEffect, useState } from 'react';
++import { api, ApiError } from '../api';
++import { getLocale, useLocale } from '../i18n';
++import { publishIdentity } from '../lib/liveSession';
++
++const endpoint = '/api/auth/workos/device';
++const messages = {
++  en: {
++    signIn: 'Sign in with StackHub', link: 'Link StackHub sign-in', code: 'Enter this code on StackHub',
++    open: 'Open StackHub', waiting: 'Waiting for approval', cancel: 'Cancel',
++    expired: 'This sign-in expired. Start again for a new code.', denied: 'StackHub approval was declined.',
++    mismatch: 'This StackHub account is not the DaMail owner.', session: 'Your local session changed. Start again.',
++    failed: 'Could not complete StackHub sign-in. Please try again.', linked: 'StackHub sign-in linked.',
++  },
++  'zh-CN': {
++    signIn: '使用 StackHub 登录', link: '关联 StackHub 登录', code: '在 StackHub 输入此验证码',
++    open: '打开 StackHub', waiting: '等待确认', cancel: '取消',
++    expired: '登录已过期，请重新获取验证码。', denied: 'StackHub 授权已拒绝。',
++    mismatch: '此 StackHub 账号不是 DaMail 所有者。', session: '本地会话已变化，请重试。',
++    failed: '无法完成 StackHub 登录，请重试。', linked: '已关联 StackHub 登录。',
++  },
++};
++
++type Attempt = { attemptId: string; expiresIn: number; expiresAt: number; retryAfter: number; userCode: string; verificationUrl: string };
++type Failure = 'expired' | 'denied' | 'mismatch' | 'session' | 'failed';
++type State = { status: 'idle' | 'starting' | 'linked' } |
++  { status: 'waiting'; attempt: Attempt } | { status: 'failed'; reason: Failure; detail?: string };
++
++export function StackHubDeviceSignIn({
++  mode, password, disabled,
++}: { mode: 'sign-in' | 'link'; password?: string; disabled?: boolean }) {
++  const [state, setState] = useState<State>({ status: 'idle' });
++  const copy = messages[useLocale()];
++  const query = useQueryClient();
++
++  useEffect(() => {
++    if (state.status !== 'waiting') return;
++    const { attempt } = state;
++    const controller = new AbortController();
++    let timer: ReturnType<typeof setTimeout>;
++    function schedule(seconds: number) {
++      timer = setTimeout(poll, Math.min(seconds * 1000, Math.max(0, attempt.expiresAt - Date.now())));
++    }
++    async function poll() {
++      if (controller.signal.aborted) return;
++      if (Date.now() >= attempt.expiresAt) {
++        setState({ status: 'failed', reason: 'expired' });
++        return;
++      }
++      try {
++        const response = await fetch(`${endpoint}/poll`, {
++          method: 'POST',
++          credentials: 'same-origin',
++          headers: { 'content-type': 'application/json', 'x-damail': '1', 'x-damail-locale': getLocale() },
++          body: JSON.stringify({ attemptId: attempt.attemptId }),
++          signal: controller.signal,
++        });
++        if (!response.ok) throw new Error();
++        const result = await response.json();
++        if (controller.signal.aborted) return;
++        switch (result.status) {
++          case 'pending': schedule(Math.max(1, Number(result.retryAfter) || 5)); break;
++          case 'signed-in':
++            publishIdentity(result.id);
++            void query.invalidateQueries({ queryKey: ['auth'] });
++            break;
++          case 'linked':
++            setState({ status: 'linked' });
++            void query.invalidateQueries({ queryKey: ['auth'] });
++            break;
++          default: {
++            const reasons: Record<string, Failure> = {
++              expired: 'expired', denied: 'denied', 'owner-mismatch': 'mismatch', 'session-changed': 'session',
++            };
++            setState({ status: 'failed', reason: reasons[result.status] ?? 'failed' });
++          }
++        }
++      } catch {
++        if (!controller.signal.aborted) setState({ status: 'failed', reason: 'failed' });
++      }
++    }
++    schedule(attempt.retryAfter);
++    return () => {
++      controller.abort();
++      clearTimeout(timer);
++    };
++  }, [state, query]);
++
++  async function start() {
++    setState({ status: 'starting' });
++    try {
++      const attempt = await api<Omit<Attempt, 'expiresAt'>>(`${endpoint}/start`, {
++        method: 'POST',
++        body: mode === 'link' ? { mode, password } : { mode, locale: getLocale() },
++      });
++      setState({ status: 'waiting', attempt: { ...attempt, expiresAt: Date.now() + attempt.expiresIn * 1000 } });
++    } catch (error) {
++      setState({
++        status: 'failed', reason: 'failed',
++        detail: error instanceof ApiError && error.status === 401 ? error.message : undefined,
++      });
++    }
++  }
++
++  function cancel(attemptId: string) {
++    setState({ status: 'idle' });
++    void api(`${endpoint}/cancel`, { method: 'POST', body: { attemptId } }).catch(() => {});
++  }
++
++  return (
++    <Flex vertical gap={8}>
++      {state.status === 'waiting' ? (
++        <>
++          <Typography.Text type="secondary">{copy.code}</Typography.Text>
++          <Typography.Text code strong>{state.attempt.userCode}</Typography.Text>
++          <Button href={state.attempt.verificationUrl} target="_blank" rel="noreferrer" icon={<ExportOutlined />}>{copy.open}</Button>
++          <Flex align="center" justify="space-between" wrap>
++            <Typography.Text role="status" type="secondary">{copy.waiting}</Typography.Text>
++            <Button type="text" onClick={() => cancel(state.attempt.attemptId)}>{copy.cancel}</Button>
++          </Flex>
++        </>
++      ) : state.status === 'linked' ? (
++        <Typography.Text type="success" role="status">{copy.linked}</Typography.Text>
++      ) : (
++        <Button block type={mode === 'sign-in' ? 'primary' : 'default'} size="large"
++          loading={state.status === 'starting'} disabled={disabled || (mode === 'link' && !password)} onClick={start}>
++          {mode === 'sign-in' ? copy.signIn : copy.link}
++        </Button>
++      )}
++      {state.status === 'failed' && <Typography.Text type="danger" role="alert">{state.detail ?? copy[state.reason]}</Typography.Text>}
++    </Flex>
++  );
++}
+diff --git a/web/src/pages/AuthPage.tsx b/web/src/pages/AuthPage.tsx
+index 3e87b06..5c361d3 100644
+--- a/web/src/pages/AuthPage.tsx
++++ b/web/src/pages/AuthPage.tsx
+@@ -67,7 +67,7 @@ function EnvelopeLine({ style }: { style?: CSSProperties }) {
+ }
+ 
+ /** 登录 / 初始化页：左侧打字标题和功能介绍，右侧表单；窄屏只留表单 */
+-export function AuthPage({ mode }: { mode: AuthMode }) {
++export function AuthPage({ mode, workosSignIn }: { mode: AuthMode; workosSignIn?: boolean }) {
+   const auth = useAuthSubmit(mode);
+   const word = useTypewriter(t.auth.typeWords);
+   // 和 auth.css 的单栏断点一致
+@@ -109,6 +109,7 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
+           auth={auth}
+           mode={mode}
+           compact={compact}
++          workosSignIn={workosSignIn}
+         />
+         <div className="auth-main-foot">{t.auth.selfHosted}</div>
+       </main>
+diff --git a/web/src/pages/auth/AuthForm.tsx b/web/src/pages/auth/AuthForm.tsx
+index fbb2529..8341bef 100644
+--- a/web/src/pages/auth/AuthForm.tsx
++++ b/web/src/pages/auth/AuthForm.tsx
+@@ -9,11 +9,12 @@ import {
+   UserOutlined,
+   WarningFilled,
+ } from '@ant-design/icons';
+-import { Button, Form, Input, Segmented } from 'antd';
++import { Button, Divider, Form, Input, Segmented } from 'antd';
+ import { useEffect, useRef, useState, type ReactNode } from 'react';
+ import { useIsCoarsePointer } from '../../hooks/viewport';
+ import { LOCALES, setLocale, t, useLocale, type Locale } from '../../i18n';
+ import { fmtLeft, type AuthMode, type AuthSubmit, type ErrorKind } from './useAuthSubmit';
++import { StackHubDeviceSignIn } from '../../components/StackHubDeviceSignIn';
+ 
+ /** 未登录时语言只存在本机；创建账号时会带上，登录后以账号保存的为准 */
+ export function LangSwitch({ className }: { className?: string }) {
+@@ -84,10 +85,12 @@ type Props = {
+   mode: AuthMode;
+   /** 窄屏单栏：标题上方显示大图标，输入框改成独立的圆角框，标签只留给读屏软件（提示文字已经说明） */
+   compact?: boolean;
++  workosSignIn?: boolean;
+ };
+ 
+ /** 登录表单：标题、错误提示、用户名密码、提交按钮和加载进度条 */
+-export function AuthForm({ auth, mode, compact = false }: Props) {
++export function AuthForm({ auth, mode, compact = false, workosSignIn }: Props) {
++  const locale = useLocale();
+   const setup = mode === 'setup';
+   // 触屏上不自动聚焦：一打开就弹键盘会盖住半个页面
+   const isCoarsePointer = useIsCoarsePointer();
+@@ -136,6 +139,12 @@ export function AuthForm({ auth, mode, compact = false }: Props) {
+       <p className="auth-subtitle">{setup ? t.auth.setupHint : t.auth.welcomeSub}</p>
+ 
+       <AuthAlert auth={auth} mode={mode} />
++      {workosSignIn && (
++        <>
++          <StackHubDeviceSignIn mode="sign-in" disabled={auth.busy} />
++          <Divider plain>{locale === 'zh-CN' ? '或使用本地密码' : 'Or use a local password'}</Divider>
++        </>
++      )}
+ 
+       <Form form={auth.form} layout="vertical" onFinish={auth.submit} onValuesChange={auth.onEdit} requiredMark={false} size="large" disabled={auth.busy}>
+         <Form.Item

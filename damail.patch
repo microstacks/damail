@@ -153,6 +153,54 @@ index 0000000..6862ce6
 +  c.header('Referrer-Policy', 'no-referrer');
 +  return c.redirect('/ai/models?chatgpt=' + result, 303);
 +});
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+index 675682d..f67214f 100644
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -1,7 +1,8 @@
+ import { Hono, type Context } from 'hono';
+ import { readSession, requireSession, type AppEnv } from '../auth/index.js';
+ import { audit } from '../lib/audit.js';
+-import { OAUTH_PROVIDERS, completeOAuth, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, type OAuthProvider } from '../services/oauth.js';
++import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, type OAuthProvider } from '../services/oauth.js';
++import { GoogleBrokerError, googleBrokerOrigin } from '../services/google-broker.js';
+ import { syncEngine } from '../sync/engine.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -32,11 +33,33 @@ export const oauthRoutes = new Hono<AppEnv>()
+     if (!p) return c.notFound();
+     const accountId = Number(c.req.query('account')) || undefined;
+     try {
++      if (p === 'google' && googleBrokerOrigin) {
++        c.header('Cache-Control', 'no-store');
++        c.header('Referrer-Policy', 'no-referrer');
++        const attempt = await beginBrokerLogin(c.var.auth.userId, accountId);
++        return c.redirect(back(p, { broker_attempt: attempt }));
++      }
+       return c.redirect(await oauthAuthorizeUrl(p, c.var.auth.userId, accountId));
+     } catch (err) {
+       return c.redirect(back(p, { oauth_error: (err as Error).message }));
+     }
+   })
++  .post('/google/broker', requireSession(), async (c) => {
++    const { attempt } = await c.req.json();
++    if (typeof attempt !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(attempt)) return c.notFound();
++    c.header('Cache-Control', 'no-store');
++    try {
++      const userId = c.var.auth.userId;
++      const result = await finishBrokerLogin(attempt, userId, async (account) => {
++        audit(`user:${userId}`, 'account.oauth', { accountId: account.id, detail: { provider: 'google' } });
++        if (account.enabled) await syncEngine.restartAccount(account.id);
++      });
++      return result.status === 'done' ? c.json({ email: result.account.email }) : c.json({ authorization: result.authorization });
++    } catch (err) {
++      if (err instanceof GoogleBrokerError) return c.json({ error: err.message }, err.code === 'invalid_grant' ? 400 : 503);
++      throw err;
++    }
++  })
+   .get('/:provider/callback', async (c) => {
+     const p = providerOf(c);
+     if (!p) return c.notFound();
 diff --git a/server/src/app.ts b/server/src/app.ts
 index 04a81a2..b7b5e4b 100644
 --- a/server/src/app.ts
@@ -559,11 +607,126 @@ index 0000000..ed92823
 +    return { access: tokens.access, models, displayNames };
 +  });
 +}
+diff --git a/server/src/services/google-broker.ts b/server/src/services/google-broker.ts
+new file mode 100644
+index 0000000..e2b023d
+--- /dev/null
++++ b/server/src/services/google-broker.ts
+@@ -0,0 +1,101 @@
++import { createHash, createHmac, randomBytes } from 'node:crypto';
++import { z } from 'zod';
++import { config } from '../config.js';
++import { L } from '../i18n/index.js';
++
++const clientId = 'microstacks-damail';
++const opaque = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
++const fullMail = 'https://mail.google.com/';
++const configured = process.env.DAMAIL_GOOGLE_BROKER_URL?.trim();
++
++export const googleBrokerOrigin = (() => {
++  if (!configured) return undefined;
++  const url = new URL(configured);
++  if (url.protocol !== 'https:' || url.origin !== configured.replace(/\/$/, '')) {
++    throw new Error('DAMAIL_GOOGLE_BROKER_URL must be an HTTPS origin');
++  }
++  return url.origin;
++})();
++
++const installation = googleBrokerOrigin && createHmac('sha256', config.masterKey)
++  .update(`damail/google-broker/v1/${googleBrokerOrigin}`).digest('base64url');
++
++export class GoogleBrokerError extends Error {
++  constructor(readonly code = 'temporarily_unavailable') {
++    super(code === 'invalid_grant'
++      ? L('谷歌授权已失效，请重新连接', 'Google authorization has expired; reconnect Gmail')
++      : L('谷歌授权代理暂时无法使用', 'The Google OAuth broker is temporarily unavailable'));
++  }
++}
++
++async function request(path: string, init: RequestInit = {}): Promise<unknown> {
++  if (!googleBrokerOrigin) throw new GoogleBrokerError();
++  try {
++    const r = await fetch(googleBrokerOrigin + path, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) });
++    const body = await r.json();
++    if (!r.ok) throw new GoogleBrokerError(body?.error === 'invalid_grant' ? 'invalid_grant' : undefined);
++    return body;
++  } catch (err) {
++    throw err instanceof GoogleBrokerError ? err : new GoogleBrokerError();
++  }
++}
++
++function parse<T>(schema: z.ZodType<T>, body: unknown): T {
++  const result = schema.safeParse(body);
++  if (!result.success) throw new GoogleBrokerError();
++  return result.data;
++}
++
++const authHeaders = () => ({ Authorization: `Bearer ${installation}` });
++
++export async function startGoogleBroker() {
++  const verifier = randomBytes(32).toString('base64url');
++  const body = await request('/v1/google/attempts', {
++    method: 'POST',
++    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
++    body: JSON.stringify({
++      client_id: clientId, challenge: createHash('sha256').update(verifier).digest('base64url'),
++      scopes: ['openid', 'email', 'profile', fullMail],
++    }),
++  });
++  const result = parse(z.object({ id: opaque, authorization: z.url() }), body);
++  const auth = new URL(result.authorization);
++  if (auth.origin !== 'https://accounts.google.com' || auth.pathname !== '/o/oauth2/v2/auth' ||
++    auth.username || auth.password || auth.searchParams.get('redirect_uri') !== googleBrokerOrigin + '/oauth/google/callback') {
++    throw new GoogleBrokerError();
++  }
++  return { ...result, verifier };
++}
++
++export async function googleBrokerStatus(id: string) {
++  const { status } = parse(z.object({ status: z.enum(['pending', 'ready', 'denied']) }),
++    await request(`/v1/google/attempts/${id}`, { headers: authHeaders() }));
++  return status;
++}
++
++const tokenSchema = z.object({
++  access_token: z.string().min(1), expires_in: z.number().int().positive(),
++  refresh_token: z.string().regex(/^ib1\.[A-Za-z0-9_-]{40,8192}$/).optional(), scope: z.string().optional(),
++});
++
++export async function googleBrokerToken(params: Record<string, string>) {
++  if (!installation) throw new GoogleBrokerError();
++  const body = await request('/v1/google/token', {
++    method: 'POST', body: new URLSearchParams({ ...params, client_id: clientId, client_secret: installation }),
++  });
++  const token = parse(tokenSchema, body);
++  if (token.scope && !token.scope.split(/\s+/).includes(fullMail)) {
++    throw new GoogleBrokerError('invalid_grant');
++  }
++  return token;
++}
++
++export async function googleBrokerMailbox(accessToken: string) {
++  const r = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
++    headers: { Authorization: `Bearer ${accessToken}` },
++    redirect: 'error', signal: AbortSignal.timeout(10_000),
++  });
++  if (!r.ok) throw new GoogleBrokerError();
++  const { email, name } = parse(z.object({ email: z.email(), email_verified: z.literal(true), name: z.string().optional() }), await r.json());
++  return { email: email.toLowerCase(), name: name ?? null };
++}
 diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
-index 398b85e..b9c2759 100644
+index 398b85e..f8896c8 100644
 --- a/server/src/services/oauth.ts
 +++ b/server/src/services/oauth.ts
-@@ -102,10 +102,15 @@ export const oauthConfigInput = z.object({
+@@ -6,6 +6,7 @@ import { db } from '../db/index.js';
+ import { accounts, settings, type Account } from '../db/schema.js';
+ import { decryptSecret, encryptSecret } from '../lib/crypto.js';
+ import { ActionError } from './actions.js';
++import { GoogleBrokerError, googleBrokerMailbox, googleBrokerOrigin, googleBrokerStatus, googleBrokerToken, startGoogleBroker } from './google-broker.js';
+ import { fetchVia, proxyUrlById } from './proxy.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -102,10 +103,15 @@ export const oauthConfigInput = z.object({
  });
  
  const settingsKey = (p: OAuthProvider) => `oauth.${p}`;
@@ -580,6 +743,153 @@ index 398b85e..b9c2759 100644
  }
  
  // 客户端密钥只给前端看首尾几位，中间用星号
+@@ -115,6 +121,7 @@ export async function getOAuthConfig(p: OAuthProvider) {
+   const c = await loadConfig(p);
+   return {
+     clientId: c?.clientId ?? '',
++    brokerOrigin: p === 'google' ? googleBrokerOrigin : undefined,
+     tenant: c?.tenant || 'common',
+     hasSecret: Boolean(c?.clientSecretEnc),
+     secretHint: c?.clientSecretEnc ? maskSecret(decryptSecret(c.clientSecretEnc)) : null,
+@@ -144,6 +151,40 @@ export async function saveOAuthConfig(p: OAuthProvider, input: unknown) {
+ 
+ type PendingAuth = { provider: OAuthProvider; userId: number; verifier: string; accountId?: number; expires: number };
+ const pending = new Map<string, PendingAuth>();
++type BrokerLogin = PendingAuth & { authorization: string; result?: Promise<Account> };
++const brokerLogins = new Map<string, BrokerLogin>();
++
++export async function beginBrokerLogin(userId: number, accountId?: number) {
++  const now = Date.now();
++  for (const [id, entry] of brokerLogins) if (entry.expires <= now) brokerLogins.delete(id);
++  if (brokerLogins.size >= 32) throw new ActionError(L('待完成的授权过多', 'Too many pending Gmail connections'), 429);
++  const { id, verifier, authorization } = await startGoogleBroker();
++  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, expires: now + 5 * 60_000 });
++  return id;
++}
++
++export async function finishBrokerLogin(id: string, userId: number, onLinked: (account: Account) => Promise<void>) {
++  const entry = brokerLogins.get(id);
++  if (!entry || entry.userId !== userId || entry.expires <= Date.now()) {
++    throw new ActionError(L('授权已过期，请重新发起', 'Authorization expired; start again'), 404);
++  }
++  if (!entry.result) {
++    const status = await googleBrokerStatus(id).catch((err: unknown) => {
++      if (entry.result) return 'ready';
++      throw err;
++    });
++    if (!entry.result && status === 'pending') return { status: 'pending' as const, authorization: entry.authorization };
++    if (!entry.result && status === 'denied') throw new ActionError(L('谷歌未完成授权', 'Google authorization was not completed'));
++    entry.result ??= (async () => {
++      const tokens = await googleBrokerToken({ grant_type: 'authorization_code', code: id, code_verifier: entry.verifier });
++      const who = await googleBrokerMailbox(tokens.access_token);
++      const account = await saveMailbox('google', entry, tokens, who, googleBrokerOrigin);
++      await onLinked(account);
++      return account;
++    })();
++  }
++  return { status: 'done' as const, account: await entry.result };
++}
+ // 已用过的 state 记住结果：服务商偶尔会把同一次授权连着回调两次（授权码不同），第二次直接沿用第一次的结果
+ type CompletedAuth = { provider: OAuthProvider; userId: number; result: Promise<Account>; expires: number };
+ const completed = new Map<string, CompletedAuth>();
+@@ -179,7 +220,7 @@ export async function oauthAuthorizeUrl(p: OAuthProvider, userId: number, accoun
+ }
+ 
+ type TokenResponse = { access_token: string; refresh_token?: string; expires_in: number; id_token?: string; error?: string; error_description?: string };
+-type StoredTokens = { refreshToken: string; accessToken: string; expiresAt: number };
++type StoredTokens = { refreshToken: string; accessToken: string; expiresAt: number; brokerOrigin?: string };
+ 
+ // 这些 OAuth 错误表示 refresh token / 授权本身已失效，重试没有意义，必须重新授权
+ const REAUTH_ERRORS = new Set(['invalid_grant', 'interaction_required', 'consent_required']);
+@@ -273,12 +314,22 @@ export async function completeOAuth(p: OAuthProvider, userId: number, state: str
+ }
+ 
+ async function exchangeCode(p: OAuthProvider, pend: PendingAuth, code: string): Promise<Account> {
+-  const spec = SPECS[p];
+   // 重新授权已有邮箱时沿用它的代理，新邮箱用 OAuth 应用设置的代理
+   const reauth = pend.accountId ? await db.query.accounts.findFirst({ where: eq(accounts.id, pend.accountId) }) : undefined;
+   const c = await loadConfig(p);
+   const proxyId = reauth ? reauth.proxyId : (c?.proxyId ?? null);
+   const t = await tokenRequest(p, { grant_type: 'authorization_code', code, redirect_uri: oauthRedirectUri(p), code_verifier: pend.verifier }, proxyId);
++  return saveMailbox(p, pend, t, emailFromIdToken(t.id_token));
++}
++
++async function saveMailbox(p: OAuthProvider, pend: PendingAuth, t: TokenResponse,
++  who: { email: string; name: string | null } | null, brokerOrigin?: string): Promise<Account> {
++  const spec = SPECS[p];
++  const reauth = pend.accountId ? await db.query.accounts.findFirst({ where: eq(accounts.id, pend.accountId) }) : undefined;
++  if (pend.accountId && (!reauth || oauthProviderOf(reauth) !== p)) {
++    throw new ActionError(L('未找到要重新授权的邮箱', 'The mailbox to reauthorize was not found'));
++  }
++  const proxyId = reauth ? reauth.proxyId : ((await loadConfig(p))?.proxyId ?? null);
+   if (!t.refresh_token)
+     throw new Error(
+       L(
+@@ -286,10 +337,9 @@ async function exchangeCode(p: OAuthProvider, pend: PendingAuth, code: string):
+         `${spec.label} did not return a refresh token; check the app permissions and authorize again`,
+       ),
+     );
+-  const who = emailFromIdToken(t.id_token);
+   if (!who) throw new Error(L(`无法从${spec.label}账号读取邮箱地址`, `Could not read the email address from the ${spec.label} account`));
+   const secretEnc = encryptSecret(
+-    JSON.stringify({ refreshToken: t.refresh_token, accessToken: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 } satisfies StoredTokens),
++    JSON.stringify({ refreshToken: t.refresh_token, accessToken: t.access_token, expiresAt: Date.now() + t.expires_in * 1000, brokerOrigin } satisfies StoredTokens),
+   );
+ 
+   const existing = pend.accountId ? reauth : await db.query.accounts.findFirst({ where: eq(accounts.email, who.email) });
+@@ -363,11 +413,19 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+   }
+   let t: TokenResponse;
+   try {
+-    t = await tokenRequest(p, { grant_type: 'refresh_token', refresh_token: stored.refreshToken }, account.proxyId);
++    const params = { grant_type: 'refresh_token', refresh_token: stored.refreshToken };
++    if (stored.brokerOrigin) {
++      if (p !== 'google' || stored.brokerOrigin !== googleBrokerOrigin) {
++        throw new ActionError(L('请恢复邮箱的谷歌授权代理或重新连接', 'Restore this mailbox’s Google OAuth broker or reconnect it'));
++      }
++      t = await googleBrokerToken(params);
++    } else {
++      t = await tokenRequest(p, params, account.proxyId);
++    }
+   } catch (err) {
+     if (err instanceof ActionError) throw err;
+     const label = SPECS[p].label;
+-    if (err instanceof OAuthTokenError && err.code && REAUTH_ERRORS.has(err.code)) {
++    if ((err instanceof OAuthTokenError || err instanceof GoogleBrokerError) && err.code && REAUTH_ERRORS.has(err.code)) {
+       throw new OAuthRefreshError(
+         L(
+           `${label}授权已失效，请在邮箱管理里重新授权：${err.message}`,
+@@ -388,6 +446,8 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+       );
+     }
+     const reason = refreshFailureReason(err);
++    if (err instanceof GoogleBrokerError && stored.accessToken && stored.expiresAt > Date.now() &&
++      (tokenVersion.get(account.id) ?? 0) === ver) return stored.accessToken;
+     throw new OAuthRefreshError(
+       L(
+         `刷新${label}授权失败，稍后会自动重试：${reason}`,
+@@ -404,7 +464,7 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+     return s?.accessToken || t.access_token;
+   }
+   // 微软会轮换 refresh token，新的要存回去；Google 通常不返回新的，沿用旧的
+-  const next: StoredTokens = { refreshToken: t.refresh_token ?? stored.refreshToken, accessToken: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 };
++  const next: StoredTokens = { ...stored, refreshToken: t.refresh_token ?? stored.refreshToken, accessToken: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 };
+   await db
+     .update(accounts)
+     .set({ secretEnc: encryptSecret(JSON.stringify(next)) })
+diff --git a/web/src/api.ts b/web/src/api.ts
+index ae29936..8b254be 100644
+--- a/web/src/api.ts
++++ b/web/src/api.ts
+@@ -770,7 +770,7 @@ export type SemanticSearchResult = {
+ };
+ 
+ export type OAuthProvider = 'microsoft' | 'google';
+-export type OAuthConfig = { clientId: string; tenant: string; hasSecret: boolean; secretHint: string | null; redirectUri: string; proxyId: number | null };
++export type OAuthConfig = { clientId: string; tenant: string; hasSecret: boolean; secretHint: string | null; redirectUri: string; proxyId: number | null; brokerOrigin?: string };
+ 
+ export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks4';
+ 
 diff --git a/web/src/components/AssistantPanel.tsx b/web/src/components/AssistantPanel.tsx
 index 2c911a0..1d4ee11 100644
 --- a/web/src/components/AssistantPanel.tsx
@@ -790,7 +1100,7 @@ index 04d5894..27a0e23 100644
    openaiCompatApi: 'OpenAI Chat',
    openaiResponses: 'OpenAI Responses',
 diff --git a/web/src/i18n/messages/oauthApps.ts b/web/src/i18n/messages/oauthApps.ts
-index 80e6ce6..71d9d32 100644
+index 80e6ce6..31eaf16 100644
 --- a/web/src/i18n/messages/oauthApps.ts
 +++ b/web/src/i18n/messages/oauthApps.ts
 @@ -6,8 +6,8 @@ const zh = {
@@ -815,7 +1125,7 @@ index 80e6ce6..71d9d32 100644
      ],
      clientIdLabel: '客户端 ID',
      clientIdHint: undefined as string | undefined,
-@@ -32,7 +32,7 @@ const zh = {
+@@ -32,12 +32,14 @@ const zh = {
    clientIdRequired: '请填写 Client ID',
    clientSecretGoogle: '客户端密钥',
    clientSecretMicrosoft: '客户端密码',
@@ -824,7 +1134,14 @@ index 80e6ce6..71d9d32 100644
    proxyHelp: (console: string) => `授权时服务器连 ${console} 用的代理，新授权的邮箱默认沿用`,
    httpsRequired: '重定向地址必须使用 HTTPS（localhost 除外），请检查 PUBLIC_URL 配置',
    configured: '已配置',
-@@ -60,8 +60,8 @@ const en: typeof zh = {
+   notConfigured: '未配置',
+   title: '授权应用',
++  brokerTitle: '通过 StackHub 连接 Gmail',
++  continueWithGoogle: '继续使用 Google',
+   desc: 'Outlook 和 Gmail 需要先注册自己的 OAuth 应用，之后添加邮箱时选「OAuth2 授权」登录。',
+   // 授权结果页
+   notCompleted: '授权没有完成',
+@@ -60,8 +62,8 @@ const en: typeof zh = {
      intro: 'Microsoft mail can only connect via OAuth2. First create an app registration:',
      steps: [
        'For account types, choose "Accounts in any organizational directory and personal Microsoft accounts"',
@@ -835,7 +1152,7 @@ index 80e6ce6..71d9d32 100644
        'Under "API permissions", add Graph delegated permissions: offline_access, Mail.ReadWrite, Mail.Send, User.Read',
      ],
      clientIdLabel: 'Client ID',
-@@ -75,8 +75,8 @@ const en: typeof zh = {
+@@ -75,8 +77,8 @@ const en: typeof zh = {
      steps: [
        'In "Google Auth Platform", fill in branding and set the audience to "External" ("Internal" for Workspace-only use)',
        'Under "Data access", add the scope https://mail.google.com/',
@@ -846,7 +1163,7 @@ index 80e6ce6..71d9d32 100644
      ],
      clientIdLabel: 'Client ID',
      clientIdHint: undefined,
-@@ -86,7 +86,7 @@ const en: typeof zh = {
+@@ -86,12 +88,14 @@ const en: typeof zh = {
    clientIdRequired: 'Enter the client ID',
    clientSecretGoogle: 'Client secret',
    clientSecretMicrosoft: 'Client secret',
@@ -855,6 +1172,87 @@ index 80e6ce6..71d9d32 100644
    proxyHelp: (console: string) => `Proxy the server uses to reach ${console} during authorization. Newly authorized accounts use it by default`,
    httpsRequired: 'The redirect URI must use HTTPS (except localhost). Check the PUBLIC_URL setting',
    configured: 'Configured',
+   notConfigured: 'Not configured',
+   title: 'OAuth apps',
++  brokerTitle: 'Connect Gmail through StackHub',
++  continueWithGoogle: 'Continue with Google',
+   desc: 'Outlook and Gmail need your own OAuth app first. Then choose "OAuth2" when adding an account.',
+   notCompleted: 'Authorization was not completed',
+   canClose: 'You can close this tab now',
+diff --git a/web/src/pages/OAuthResultPage.tsx b/web/src/pages/OAuthResultPage.tsx
+index 3c802bf..8005ff3 100644
+--- a/web/src/pages/OAuthResultPage.tsx
++++ b/web/src/pages/OAuthResultPage.tsx
+@@ -1,7 +1,7 @@
+-import { Button, Card, Flex, Result, Typography } from 'antd';
++import { Button, Card, Flex, Result, Spin, Typography } from 'antd';
+ import { useEffect, useRef, useState } from 'react';
+ import { useNavigate, useSearchParams } from 'react-router';
+-import type { OAuthProvider } from '../api';
++import { api, ApiError, type OAuthProvider } from '../api';
+ import { OAUTH_META, useOAuthChannel, type OAuthResult } from './settings/OAuth';
+ import { t } from '../i18n';
+ 
+@@ -12,6 +12,59 @@ const CLOSE_AFTER = 5;
+  * 结果传回发起授权的页面；成功且对方收到后倒计时关闭，失败时留着看原因
+  */
+ export function OAuthResultPage() {
++  const [params] = useSearchParams();
++  const attempt = params.get('broker_attempt');
++  return attempt ? <BrokerConnect attempt={attempt} /> : <AuthorizationResult />;
++}
++
++function BrokerConnect({ attempt }: { attempt: string }) {
++  const navigate = useNavigate();
++  const [authorization, setAuthorization] = useState<string>();
++
++  useEffect(() => {
++    let stopped = false;
++    let timer: number | undefined;
++    const deadline = Date.now() + 5 * 60_000;
++    const finish = (params: Record<string, string>) => {
++      if (!stopped) navigate('/oauth/result?' + new URLSearchParams({ provider: 'google', ...params }), { replace: true });
++    };
++    const poll = async () => {
++      try {
++        const result = await api<{ authorization: string } | { email: string }>('/api/oauth/google/broker', {
++          method: 'POST', body: { attempt },
++        });
++        if (stopped) return;
++        if ('email' in result) return finish({ oauth: 'ok', email: result.email });
++        setAuthorization(result.authorization);
++      } catch (err) {
++        // Retry brief broker outages during consent, but stop on a denied or expired attempt.
++        if (err instanceof ApiError && err.status < 500) return finish({ oauth_error: err.message });
++      }
++      if (Date.now() >= deadline) return finish({ oauth_error: t.oauthApps.notCompleted });
++      if (!stopped) timer = window.setTimeout(poll, 2000);
++    };
++    void poll();
++    return () => {
++      stopped = true;
++      window.clearTimeout(timer);
++    };
++  }, [attempt, navigate]);
++
++  return (
++    <Flex align="center" justify="center" style={{ minHeight: '100%', padding: 16 }}>
++      <Card>
++        <Flex vertical align="center" gap={16}>
++          <Typography.Title level={4} style={{ margin: 0 }}>{t.oauthApps.brokerTitle}</Typography.Title>
++          {authorization ? (
++            <Button type="primary" href={authorization} target="_blank" rel="noopener noreferrer">{t.oauthApps.continueWithGoogle}</Button>
++          ) : <Spin />}
++        </Flex>
++      </Card>
++    </Flex>
++  );
++}
++
++function AuthorizationResult() {
+   const navigate = useNavigate();
+   const [params] = useSearchParams();
+   const provider = params.get('provider') as OAuthProvider | null;
 diff --git a/web/src/pages/ai/AiSettingsPage.tsx b/web/src/pages/ai/AiSettingsPage.tsx
 index 5decb59..dc48e08 100644
 --- a/web/src/pages/ai/AiSettingsPage.tsx
@@ -876,7 +1274,7 @@ index 5decb59..dc48e08 100644
                size="small"
                title={
 diff --git a/web/src/pages/settings/AccountForm.tsx b/web/src/pages/settings/AccountForm.tsx
-index 2109bbc..0bf1aba 100644
+index 2109bbc..cee194c 100644
 --- a/web/src/pages/settings/AccountForm.tsx
 +++ b/web/src/pages/settings/AccountForm.tsx
 @@ -75,7 +75,7 @@ function SectionTitle({ children }: { children: ReactNode }) {
@@ -884,15 +1282,32 @@ index 2109bbc..0bf1aba 100644
    const meta = OAUTH_META[provider];
    const cfg = useOAuthConfig(provider);
 -  const ready = Boolean(cfg.data?.clientId && cfg.data.hasSecret);
-+  const ready = Boolean(cfg.data?.clientId);
++  const ready = Boolean(cfg.data?.brokerOrigin || cfg.data?.clientId);
    return (
      <div className="oauth-provider">
        <Flex align="center" gap={12} className="oauth-provider-head">
+@@ -99,7 +99,7 @@ function OAuthProviderRow({ provider, onConfigure }: { provider: OAuthProvider;
+           {ready ? (
+             <>
+               <CheckCircleFilled style={{ color: 'var(--ant-color-success)' }} />
+-              <Typography.Text type="secondary">{t.accountForm.appConfigured(meta.consoleName)}</Typography.Text>
++              <Typography.Text type="secondary">{t.accountForm.appConfigured(cfg.data?.brokerOrigin ? 'StackHub' : meta.consoleName)}</Typography.Text>
+               <Typography.Link onClick={onConfigure}>{t.accountForm.editConfig}</Typography.Link>
+             </>
+           ) : (
 diff --git a/web/src/pages/settings/OAuthAppsPage.tsx b/web/src/pages/settings/OAuthAppsPage.tsx
-index 1b9e1c6..f16cf54 100644
+index 1b9e1c6..1a24c6f 100644
 --- a/web/src/pages/settings/OAuthAppsPage.tsx
 +++ b/web/src/pages/settings/OAuthAppsPage.tsx
-@@ -82,13 +82,13 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
+@@ -45,6 +45,7 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
+   };
+ 
+   if (cfg.isPending) return <Skeleton active />;
++  if (cfg.data?.brokerOrigin) return <Alert type="info" title={t.oauthApps.brokerTitle} description={cfg.data.brokerOrigin} />;
+ 
+   // 地址跟在步骤文字后面，不单独占一行；窄屏下允许断开
+   const redirect = (
+@@ -82,13 +83,13 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
            name="clientSecret"
            label={provider === 'google' ? t.oauthApps.clientSecretGoogle : t.oauthApps.clientSecretMicrosoft}
            tooltip={tip(t.accountForm.secretTip)}
@@ -908,12 +1323,12 @@ index 1b9e1c6..f16cf54 100644
            <Alert type="warning" showIcon title={t.oauthApps.httpsRequired} style={{ marginBottom: 16 }} />
          )}
          <Flex justify="flex-end">
-@@ -103,7 +103,7 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
+@@ -103,7 +104,7 @@ function OAuthAppPanel({ provider }: { provider: OAuthProvider }) {
  
  function TabLabel({ provider }: { provider: OAuthProvider }) {
    const cfg = useOAuthConfig(provider);
 -  const ready = Boolean(cfg.data?.clientId && cfg.data.hasSecret);
-+  const ready = Boolean(cfg.data?.clientId);
++  const ready = Boolean(cfg.data?.brokerOrigin || cfg.data?.clientId);
    return (
      <Space size={8}>
        {provider === 'microsoft' ? 'Microsoft' : 'Google'}

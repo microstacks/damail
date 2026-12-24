@@ -3,9 +3,9 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "29f20b4780014ce88e603df7853c415d",
+  "hash": "49cd0f86037a51c3c8a91a3bda7581c5",
   "rank": 1,
-  "image": {"name": "microstacks/damail@sha256:e4da781c974ab20fb9d6859c9043c9f79c8ff950467bc9a0674a6abeac620e3a"},
+  "image": {"name": "microstacks/damail@sha256:911190c2e3feede24165e329c9e55a6f4ff293da5cd2efb69cea8e38cb7f421d"},
   "command": ["node"],
   "args": ["dist/index.js"],
   "env": [
@@ -16,7 +16,9 @@
     {"key": "PUBLIC_URL", "value": "http://127.0.0.1"},
     {"key": "UPDATE_CHECK", "value": "false"},
     {"key": "DAMAIL_GOOGLE_CLIENT_ID", "value": "301661297866-njm0pqnr0ahsqim8uubq1voom3m8f50k.apps.googleusercontent.com"},
-    {"key": "DAMAIL_CHATGPT_PLAN", "value": "true"}
+    {"key": "DAMAIL_CHATGPT_PLAN", "value": "true"},
+    {"key": "DAMAIL_WORKOS_ISSUER", "value": "https://panoramic-conch-67-staging.authkit.app"},
+    {"key": "DAMAIL_WORKOS_CLIENT_ID", "value": "client_01MAKE01PPJ50F528CWS0FXXSA"}
   ],
   "endpoints": [{"port": 8787, "virtual": 80, "protocol": "tcp"}],
   "volumes": [{"type": "volume", "source": "damail-files", "target": "/data"}],
