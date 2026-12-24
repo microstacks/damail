@@ -21,6 +21,19 @@ See [WorkOS Connect device authorization](https://workos.com/docs/authkit/cli-au
 
 ## Enable it in the DaMail stack
 
+To publish in GitHub Actions, set the variable `DOCKERHUB_USERNAME` and
+the secret `DOCKERHUB_TOKEN` under **Settings > Secrets and variables >
+Actions**. The token needs write access to `microstacks/damail`. On the
+repo's **Actions** tab, open **Publish DaMail image** and select **Run
+workflow**. It builds both architectures, verifies the combined digest,
+and updates the selected branch's image pin. Uncheck **Commit the
+verified image pin to this branch** to publish without updating the
+stack. The run summary includes the Mac deploy command after pinning.
+If branch protection rejects the bot's commit, use the published digest
+to update the pin through the normal review process.
+
+### Manual build
+
 Build DaMail with both [publisher patches](../README.md#build). Pin the
 new image digest and add these two **public** values to the root block's
 `env` array before publishing:

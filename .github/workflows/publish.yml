@@ -1,0 +1,117 @@
+name: Publish DaMail image
+
+on:
+  workflow_dispatch:
+    inputs:
+      pin_stack:
+        description: Commit the verified image pin to this branch
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: damail-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: microstacks/damail
+  UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
+
+jobs:
+  build:
+    if: github.repository == 'microstacks/damail' && github.ref_type == 'branch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Sign in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "${DOCKERHUB_TOKEN:?Set the DOCKERHUB_TOKEN Actions secret}" |
+            docker login --username "${DOCKERHUB_USERNAME:?Set the DOCKERHUB_USERNAME Actions variable}" --password-stdin
+      - name: Build and publish platform image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          source="$RUNNER_TEMP/damail-source"
+          git init --quiet "$source"
+          git -C "$source" fetch --depth=1 https://github.com/gopkg-dev/damail.git "$UPSTREAM_REV"
+          git -C "$source" checkout --detach FETCH_HEAD
+          git -C "$source" apply --check "$PWD/damail.patch" "$PWD/workos-device.patch"
+          git -C "$source" apply "$PWD/damail.patch" "$PWD/workos-device.patch"
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform "linux/$ARCH" --push \
+            --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
+            --tag "$IMAGE:build-$GITHUB_RUN_ID-$ARCH" "$source"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      image: ${{ steps.index.outputs.image }}
+    steps:
+      - name: Sign in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Publish and verify the multi-platform digest
+        id: index
+        run: |
+          tag="$IMAGE:workos-$GITHUB_SHA-$GITHUB_RUN_ID"
+          docker buildx imagetools create --tag "$tag" \
+            "$IMAGE:build-$GITHUB_RUN_ID-amd64" "$IMAGE:build-$GITHUB_RUN_ID-arm64"
+          docker buildx imagetools inspect --raw "$tag" > "$RUNNER_TEMP/index.json"
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' \
+            "$RUNNER_TEMP/index.json"
+          digest=$(sha256sum "$RUNNER_TEMP/index.json" | cut -d ' ' -f 1)
+          pinned="$IMAGE@sha256:$digest"
+          docker buildx imagetools inspect --raw "$pinned" > /dev/null
+          printf 'image=%s\n' "$pinned" >> "$GITHUB_OUTPUT"
+          printf 'Published `%s` for AMD64 and ARM64.\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
+
+  pin:
+    if: inputs.pin_stack
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Pin the published DaMail image
+        env:
+          PINNED_IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          [[ "$PINNED_IMAGE" =~ ^microstacks/damail@sha256:[0-9a-f]{64}$ ]]
+          hash=$(python3 -c 'import hashlib, sys; print(hashlib.md5(("/" + sys.argv[1]).encode()).hexdigest())' "$PINNED_IMAGE")
+          jq --arg pin "$PINNED_IMAGE" --arg hash "$hash" \
+            '.image.name = $pin | .hash = $hash' .block > "$RUNNER_TEMP/block.json"
+          mv "$RUNNER_TEMP/block.json" .block
+          if ! git diff --quiet -- .block; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- .block
+            git commit -m 'Pin the published DaMail WorkOS image'
+            git push origin "HEAD:$GITHUB_REF"
+          fi
+          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" 127.0.0.1`\n' \
+            "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
