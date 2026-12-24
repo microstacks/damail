@@ -1,9 +1,13 @@
 diff --git a/.env.example b/.env.example
-index c325b7a..7679d70 100644
+index c325b7a..db53c5c 100644
 --- a/.env.example
 +++ b/.env.example
-@@ -11,6 +11,8 @@ PUBLIC_URL=http://localhost:8787
- # Optional public WorkOS Connect device sign-in. PUBLIC_URL must use 127.0.0.1.
+@@ -8,9 +8,11 @@ MASTER_KEY=
+ POSTGRES_PASSWORD=change-me
+ # 对外访问地址；通过 HTTPS 访问时 COOKIE_SECURE 设为 true
+ PUBLIC_URL=http://localhost:8787
+-# Optional public WorkOS Connect device sign-in. PUBLIC_URL must use 127.0.0.1.
++# Optional public WorkOS Connect device sign-in. Use a local DaMail PUBLIC_URL.
  # DAMAIL_WORKOS_ISSUER=https://example-staging.authkit.app
  # DAMAIL_WORKOS_CLIENT_ID=client_example
 +# Optional StackHub HTTPS backend for separate Gmail consent and renewal via WorkOS Pipes.
@@ -12,26 +16,47 @@ index c325b7a..7679d70 100644
 
  # Docker 端口映射和镜像版本，默认 127.0.0.1:8787、latest
 diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
-index f67214f..85d8cfa 100644
+index f67214f..a68ee8d 100644
 --- a/server/src/api/oauth.ts
 +++ b/server/src/api/oauth.ts
-@@ -1,5 +1,5 @@
+@@ -1,8 +1,9 @@
++import { randomBytes } from 'node:crypto';
  import { Hono, type Context } from 'hono';
 -import { readSession, requireSession, type AppEnv } from '../auth/index.js';
 +import { readSession, requireSession, sessionBinding, type AppEnv } from '../auth/index.js';
  import { audit } from '../lib/audit.js';
  import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, type OAuthProvider } from '../services/oauth.js';
- import { GoogleBrokerError, googleBrokerOrigin } from '../services/google-broker.js';
-@@ -36,7 +36,7 @@ export const oauthRoutes = new Hono<AppEnv>()
+-import { GoogleBrokerError, googleBrokerOrigin } from '../services/google-broker.js';
++import { GoogleBrokerError, googleBrokerOrigin, googlePipesTarget } from '../services/google-broker.js';
+ import { syncEngine } from '../sync/engine.js';
+ import { L } from '../i18n/index.js';
+
+@@ -36,8 +37,22 @@ export const oauthRoutes = new Hono<AppEnv>()
        if (p === 'google' && googleBrokerOrigin) {
          c.header('Cache-Control', 'no-store');
          c.header('Referrer-Policy', 'no-referrer');
 -        const attempt = await beginBrokerLogin(c.var.auth.userId, accountId);
+-        return c.redirect(back(p, { broker_attempt: attempt }));
++        if (googlePipesTarget && c.req.header('sec-fetch-site') !== 'same-origin') {
++          return c.redirect(back(p, { oauth_error: 'Start Gmail authorization from DaMail’s Mail accounts page.' }));
++        }
 +        const attempt = await beginBrokerLogin(c.var.auth.userId, sessionBinding(c), accountId);
-         return c.redirect(back(p, { broker_attempt: attempt }));
++        if (googlePipesTarget && attempt.handoff) {
++          const nonce = randomBytes(16).toString('base64url');
++          // Send only the origin on the cross-site form POST, never the handoff secret in a URL.
++          c.header('Referrer-Policy', 'origin');
++          c.header('Content-Security-Policy', `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-${nonce}'`);
++          return c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connecting Gmail</title>
++            <form method="post" action="${attempt.authorization}">
++              <input type="hidden" name="handoff" value="${attempt.handoff}">
++              <noscript><button type="submit">Continue to Google</button></noscript>
++            </form><script nonce="${nonce}">document.forms[0].submit()</script></html>`);
++        }
++        return c.redirect(back(p, { broker_attempt: attempt.id }));
        }
        return c.redirect(await oauthAuthorizeUrl(p, c.var.auth.userId, accountId));
-@@ -50,7 +50,7 @@ export const oauthRoutes = new Hono<AppEnv>()
+     } catch (err) {
+@@ -50,7 +65,7 @@ export const oauthRoutes = new Hono<AppEnv>()
      c.header('Cache-Control', 'no-store');
      try {
        const userId = c.var.auth.userId;
@@ -67,6 +92,23 @@ index 989e0b2..784ba81 100644
        if (isLocale(user.locale)) await rememberUserLocale(user.id, user.locale);
        audit(`user:${user.id}`, 'auth.workos_login');
        return c.json({ status: 'signed-in', id: user.id });
+diff --git a/server/src/app.ts b/server/src/app.ts
+index b7b5e4b..880744e 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -58,7 +58,11 @@ export function createApp() {
+   app.use('*', localeMiddleware);
+   app.use('*', requestBodyLimits());
+   app.use('/api/*', logger());
+-  app.use('*', secureHeaders({ crossOriginEmbedderPolicy: false, contentSecurityPolicy: undefined }));
++  app.use('*', secureHeaders({ crossOriginEmbedderPolicy: false, contentSecurityPolicy: undefined, referrerPolicy: false }));
++  app.use('*', async (c, next) => {
++    await next();
++    if (!c.res.headers.has('Referrer-Policy')) c.header('Referrer-Policy', 'no-referrer');
++  });
+
+   // 审计：开放接口每次调用都记录，网页后台记录写操作（规则见 lib/audit.ts）
+   app.use('/api/*', auditRequests('api'));
 diff --git a/server/src/auth/index.ts b/server/src/auth/index.ts
 index 1769ab0..89e770d 100644
 --- a/server/src/auth/index.ts
@@ -90,9 +132,21 @@ index 1769ab0..89e770d 100644
 
  export function clearSession(c: Context) {
 diff --git a/server/src/auth/workos-device.ts b/server/src/auth/workos-device.ts
-index ca24499..b7a495b 100644
+index ca24499..fa432b2 100644
 --- a/server/src/auth/workos-device.ts
 +++ b/server/src/auth/workos-device.ts
+@@ -18,9 +18,9 @@ export function workosDeviceConfig(issuer: string | undefined, clientId: string
+     throw new Error('Set a WorkOS AuthKit HTTPS origin and a public Connect client ID.');
+   }
+   const local = new URL(publicUrl);
+-  if (local.hostname !== '127.0.0.1' || local.username || local.password ||
++  if (!['127.0.0.1', 'damail.microstacks.local'].includes(local.hostname) || local.username || local.password ||
+       local.pathname !== '/' || local.search || local.hash || !['http:', 'https:'].includes(local.protocol)) {
+-    throw new Error('StackHub device sign-in requires a loopback DaMail PUBLIC_URL on 127.0.0.1.');
++    throw new Error('StackHub device sign-in requires a local DaMail PUBLIC_URL.');
+   }
+   return { issuer: url.origin, clientId, origin: local.origin };
+ }
 @@ -59,6 +59,7 @@ export function createWorkosDeviceClient(
          throw new Error('WorkOS device approval failed.');
        }
@@ -132,7 +186,7 @@ index 0000000..c1ed282
 +  return proof && proof.expiresAt > Date.now() ? proof.token : undefined;
 +}
 diff --git a/server/src/services/google-broker.ts b/server/src/services/google-broker.ts
-index e2b023d..a79b690 100644
+index e2b023d..fdb9904 100644
 --- a/server/src/services/google-broker.ts
 +++ b/server/src/services/google-broker.ts
 @@ -6,34 +6,45 @@ import { L } from '../i18n/index.js';
@@ -216,15 +270,16 @@ index e2b023d..a79b690 100644
      body: JSON.stringify({
        client_id: clientId, challenge: createHash('sha256').update(verifier).digest('base64url'),
        scopes: ['openid', 'email', 'profile', fullMail],
-+      ...(googlePipesTarget && { workos_access_token: accessProof }),
++      ...(googlePipesTarget && { workos_access_token: accessProof, browser_handoff: true }),
      }),
    });
-   const result = parse(z.object({ id: opaque, authorization: z.url() }), body);
+-  const result = parse(z.object({ id: opaque, authorization: z.url() }), body);
++  const result = parse(z.object({ id: opaque, authorization: z.url(), handoff: opaque.optional() }), body);
    const auth = new URL(result.authorization);
 -  if (auth.origin !== 'https://accounts.google.com' || auth.pathname !== '/o/oauth2/v2/auth' ||
 -    auth.username || auth.password || auth.searchParams.get('redirect_uri') !== googleBrokerOrigin + '/oauth/google/callback') {
 +  const valid = googlePipesTarget
-+    ? auth.href === `${target}/authorize/${result.id}`
++    ? Boolean(result.handoff) && auth.href === `${target}/handoff/${result.id}`
 +    : auth.origin === 'https://accounts.google.com' && auth.pathname === '/o/oauth2/v2/auth' &&
 +      !auth.username && !auth.password && auth.searchParams.get('redirect_uri') === `${target}/oauth/google/callback`;
 +  if (!valid) {
@@ -273,7 +328,7 @@ index e2b023d..a79b690 100644
  }
 
 diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
-index f8896c8..691301a 100644
+index f8896c8..3bf771d 100644
 --- a/server/src/services/oauth.ts
 +++ b/server/src/services/oauth.ts
 @@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
@@ -308,9 +363,10 @@ index f8896c8..691301a 100644
    if (brokerLogins.size >= 32) throw new ActionError(L('待完成的授权过多', 'Too many pending Gmail connections'), 429);
 -  const { id, verifier, authorization } = await startGoogleBroker();
 -  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, expires: now + 5 * 60_000 });
-+  const { id, verifier, authorization } = await startGoogleBroker(workosMailProof(session));
+-  return id;
++  const { id, verifier, authorization, handoff } = await startGoogleBroker(workosMailProof(session));
 +  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, session, expires: now + 5 * 60_000 });
-   return id;
++  return { id, authorization, handoff };
  }
 
 -export async function finishBrokerLogin(id: string, userId: number, onLinked: (account: Account) => Promise<void>) {
@@ -335,33 +391,43 @@ index f8896c8..691301a 100644
        t = await tokenRequest(p, params, account.proxyId);
      }
 diff --git a/server/test/workos-device.test.ts b/server/test/workos-device.test.ts
-index d7860bd..c5ee102 100644
+index d7860bd..05aa26a 100644
 --- a/server/test/workos-device.test.ts
 +++ b/server/test/workos-device.test.ts
-@@ -1,5 +1,5 @@
+@@ -1,10 +1,9 @@
  import assert from 'node:assert/strict';
 -import { randomBytes } from 'node:crypto';
 +import { createHash, randomBytes } from 'node:crypto';
  import { mkdtemp, rm } from 'node:fs/promises';
  import os from 'node:os';
  import path from 'node:path';
-@@ -17,10 +17,14 @@ test('StackHub device login is restricted to loopback and public configuration',
+ import { test } from 'node:test';
+-import { Hono } from 'hono';
+ import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+ import pg from 'pg';
+ import { workosDeviceConfig } from '../src/auth/workos-device.js';
+@@ -15,12 +14,18 @@ test('StackHub device login is restricted to loopback and public configuration',
+   assert.throws(() => workosDeviceConfig(issuer, 'client_test', 'https://damail.example.com'));
+   assert.throws(() => workosDeviceConfig('http://stackhub-test.authkit.app', 'client_test', 'http://127.0.0.1'));
    assert.equal(workosDeviceConfig(issuer, 'client_test', 'http://127.0.0.1')?.origin, 'http://127.0.0.1');
++  assert.equal(workosDeviceConfig(issuer, 'client_test', 'http://damail.microstacks.local')?.origin, 'http://damail.microstacks.local');
  });
 
 -test('device sign-in provisions or verifies one DaMail owner without touching mailbox access', async (t) => {
+-  const base = 'http://127.0.0.1';
 +test('DaMail signs in separately, links Gmail over Pipes, and refreshes the saved mailbox', async (t) => {
-   const base = 'http://127.0.0.1';
++  const base = 'http://damail.microstacks.local';
    const issuer = 'https://stackhub-test.authkit.app';
    const clientId = 'client_damail';
 +  const stackhub = 'https://stackhub.test';
 +  const pipesTarget = `${stackhub}/api/damail/gmail`;
 +  const attemptKey = 'a'.repeat(43);
++  const handoff = 'h'.repeat(43);
 +  const refreshHandle = `pipes_${'b'.repeat(43)}`;
    const seed = 'device-test-password';
    const scope = 'openid profile email';
    const databaseUrl = new URL(process.env.TEST_DATABASE_URL ?? 'postgres://damail:damail@127.0.0.1:55434/damail_test');
-@@ -36,7 +40,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -36,7 +41,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
      await admin.end();
      await rm(dataDir, { recursive: true, force: true });
    });
@@ -370,7 +436,7 @@ index d7860bd..c5ee102 100644
    await admin.query(`
      CREATE SCHEMA ${schema};
      CREATE TABLE ${schema}.users (
-@@ -51,11 +55,21 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -51,11 +56,21 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
        account_id INTEGER, target TEXT, detail JSONB, source TEXT, ip TEXT, user_agent TEXT,
        status INTEGER, duration_ms INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
      );
@@ -393,7 +459,7 @@ index d7860bd..c5ee102 100644
    });
 
    const keys = await generateKeyPair('RS256', { extractable: true });
-@@ -66,8 +80,41 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -66,8 +81,42 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    let subject = 'user_owner';
    let verified = true;
    let polls = 0;
@@ -411,10 +477,11 @@ index d7860bd..c5ee102 100644
 +      if (url.href === `${pipesTarget}/v1/google/attempts`) {
 +        const body = JSON.parse(init.body as string);
 +        assert.equal(body.workos_access_token, 'not-retained');
++        assert.equal(body.browser_handoff, true);
 +        assert.deepEqual(body.scopes, ['openid', 'email', 'profile', 'https://mail.google.com/']);
 +        installation = bearer;
 +        challenge = body.challenge;
-+        return Response.json({ id: attemptKey, authorization: `${pipesTarget}/authorize/${attemptKey}` });
++        return Response.json({ id: attemptKey, handoff, authorization: `${pipesTarget}/handoff/${attemptKey}` });
 +      }
 +      assert.equal(bearer, installation);
 +      if (url.href === `${pipesTarget}/v1/google/attempts/${attemptKey}`) return Response.json({ status: 'ready' });
@@ -435,21 +502,22 @@ index d7860bd..c5ee102 100644
      assert.equal(url.origin, issuer);
      if (url.pathname === '/oauth2/jwks') return Response.json({ keys: [jwk] });
      const data = new URLSearchParams(init.body as URLSearchParams);
-@@ -92,9 +139,11 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -91,10 +140,11 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+     return Response.json({ id_token: token, access_token: 'not-retained', refresh_token: 'not-retained' });
    });
 
-   const { authRoutes } = await import('../src/api/auth.js');
+-  const { authRoutes } = await import('../src/api/auth.js');
 -  const { pool } = await import('../src/db/index.js');
-+  const { oauthRoutes } = await import('../src/api/oauth.js');
++  const { createApp } = await import('../src/app.js');
 +  const { accountCredentials } = await import('../src/services/oauth.js');
 +  const { pool, db } = await import('../src/db/index.js');
    closePool = () => pool.end();
 -  const app = new Hono().route('/api/auth', authRoutes);
-+  const app = new Hono().route('/api/auth', authRoutes).route('/api/oauth', oauthRoutes);
++  const app = createApp();
    const cookie = (response: Response, name: string) =>
      response.headers.getSetCookie().map((part) => part.split(';')[0]!).find((part) => part.startsWith(`${name}=`) && !part.endsWith('='));
    const request = (resource: string, body?: unknown, cookies: (string | undefined)[] = [], origin = base) => app.request(
-@@ -134,6 +183,27 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -134,6 +184,36 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    const session = cookie(approval, 'dm_session');
    assert(session);
    assert.equal((await approval.json()).status, 'signed-in');
@@ -458,9 +526,18 @@ index d7860bd..c5ee102 100644
 +  const { startGoogleBroker, googleBrokerToken } = await import('../src/services/google-broker.js');
 +  const binding = createHash('sha256').update(session.slice('dm_session='.length)).digest('hex');
 +  await assert.rejects(startGoogleBroker(workosMailProof('another-session')), /sign in with StackHub/);
-+  const consent = await app.request(`${base}/api/oauth/google/start`, { headers: { Cookie: session } });
-+  assert.equal(consent.status, 302);
-+  assert.equal(new URL(consent.headers.get('location')!, base).searchParams.get('broker_attempt'), attemptKey);
++  const crossSite = await app.request(`${base}/api/oauth/google/start`, { headers: { Cookie: session, 'Sec-Fetch-Site': 'cross-site' } });
++  assert.equal(crossSite.status, 302);
++  assert.match(crossSite.headers.get('location') || '', /oauth_error=/);
++  assert.equal(installation, null);
++  const consent = await app.request(`${base}/api/oauth/google/start`, { headers: { Cookie: session, 'Sec-Fetch-Site': 'same-origin' } });
++  assert.equal(consent.status, 200);
++  assert.equal(consent.headers.get('referrer-policy'), 'origin');
++  const form = await consent.text();
++  assert(form.includes(`method="post" action="${pipesTarget}/handoff/${attemptKey}"`));
++  assert(form.includes(`name="handoff" value="${handoff}"`));
++  assert(form.includes('document.forms[0].submit()'));
++  assert(!form.includes('not-retained'));
 +  const result = await app.request(`${base}/api/oauth/google/broker`, { method: 'POST',
 +    headers: { Cookie: session, 'Content-Type': 'application/json', 'x-damail': '1' },
 +    body: JSON.stringify({ attempt: attemptKey }),
@@ -477,7 +554,7 @@ index d7860bd..c5ee102 100644
    const ownerStatus = await (await request('status', undefined, [session])).json();
    assert.equal(ownerStatus.user.username, 'owner');
    assert.equal(ownerStatus.workosLinked, true);
-@@ -179,4 +249,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -179,4 +259,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    const signedIn = await poll(signIn);
    assert.equal((await (await request('status', undefined, [cookie(signedIn, 'dm_session')])).json()).user.username, 'existing');
    assert.equal((await request('login', { username: 'existing', password: seed })).status, 200);
@@ -485,3 +562,29 @@ index d7860bd..c5ee102 100644
 +  assert.equal(workosMailProof(binding), undefined, 'local sign-in proof expires independently of the mail grant');
 +  assert.deepEqual(await accountCredentials(mailbox), { accessToken: 'second-google-token' });
  });
+diff --git a/web/src/pages/OAuthResultPage.tsx b/web/src/pages/OAuthResultPage.tsx
+index 8005ff3..327283d 100644
+--- a/web/src/pages/OAuthResultPage.tsx
++++ b/web/src/pages/OAuthResultPage.tsx
+@@ -14,10 +14,10 @@ const CLOSE_AFTER = 5;
+ export function OAuthResultPage() {
+   const [params] = useSearchParams();
+   const attempt = params.get('broker_attempt');
+-  return attempt ? <BrokerConnect attempt={attempt} /> : <AuthorizationResult />;
++  return attempt ? <BrokerConnect attempt={attempt} returned={params.get('pipes_returned') === '1'} /> : <AuthorizationResult />;
+ }
+
+-function BrokerConnect({ attempt }: { attempt: string }) {
++function BrokerConnect({ attempt, returned }: { attempt: string; returned: boolean }) {
+   const navigate = useNavigate();
+   const [authorization, setAuthorization] = useState<string>();
+
+@@ -55,7 +55,7 @@ function BrokerConnect({ attempt }: { attempt: string }) {
+       <Card>
+         <Flex vertical align="center" gap={16}>
+           <Typography.Title level={4} style={{ margin: 0 }}>{t.oauthApps.brokerTitle}</Typography.Title>
+-          {authorization ? (
++          {authorization && !returned ? (
+             <Button type="primary" href={authorization} target="_blank" rel="noopener noreferrer">{t.oauthApps.continueWithGoogle}</Button>
+           ) : <Spin />}
+         </Flex>

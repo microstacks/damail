@@ -121,7 +121,7 @@ jobs:
           if [[ -n "$origin" ]]; then
             [[ "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]
             curl -fsS --proto '=https' --retry 2 --max-time 65 "$origin/api/damail/gmail/health" |
-              jq -e '.ok == true and .provider == "workos-pipes"' >/dev/null
+              jq -e '.ok == true and .provider == "workos-pipes" and .browser_handoff == true' >/dev/null
             callback=$(curl -fsS --proto '=https' --max-time 20 -o /dev/null \
               -w '%{http_code} %{redirect_url}' "$origin/api/gmail/callback")
             [[ "$callback" == "303 $origin/api/gmail/complete" ]]
@@ -129,7 +129,8 @@ jobs:
           jq --arg pin "$PINNED_IMAGE" --arg hash "$hash" --arg pipes "$origin" \
             '.image.name = $pin | .hash = $hash |
              if $pipes == "" then . else
-               .env |= (map(select(.key != "DAMAIL_WORKOS_PIPES_ORIGIN")) +
+               .env |= (map(if .key == "PUBLIC_URL" then .value = "http://damail.microstacks.local" else . end) |
+                 map(select(.key != "DAMAIL_WORKOS_PIPES_ORIGIN")) +
                  [{key: "DAMAIL_WORKOS_PIPES_ORIGIN", value: $pipes}])
              end' .block > "$RUNNER_TEMP/block.json"
           mv "$RUNNER_TEMP/block.json" .block
@@ -140,5 +141,5 @@ jobs:
             git commit -m 'Pin the published DaMail image'
             git push origin "HEAD:$GITHUB_REF"
           fi
-          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" 127.0.0.1`\n' \
+          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" damail.microstacks.local`\n' \
             "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

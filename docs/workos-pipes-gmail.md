@@ -2,7 +2,8 @@
 
 DaMail signs into StackHub with a public WorkOS Connect device client. That
 does not connect a mailbox. **Settings > Mail accounts > Add account > OAuth2
-> Google** starts separate consent. WorkOS stores and refreshes Google's
+> Google** opens Google consent directly, with no additional hosted StackHub
+login. WorkOS stores and refreshes Google's
 tokens; DaMail gets a short-lived Gmail access token and uses IMAP and SMTP
 directly. StackHub's existing backend serves the callback and the renewal
 endpoint. DaMail needs no Google client secret or WorkOS API key and does
@@ -41,7 +42,8 @@ not call `auth.stackhub.cloud` for Pipes-backed mailboxes.
 
    Set `DAMAIL_WORKOS_PIPES_AUDIENCE` only if the Connect access token uses a
    different audience than the backend's `WORKOS_CLIENT_ID`.
-   `/api/damail/gmail/health` checks that the backend routes are enabled.
+   `/api/damail/gmail/health` must report `browser_handoff: true` for the
+   direct consent flow. The shared callback is unchanged.
 5. Push the `workos-pipes` preview branch to build and pin a Pipes-enabled
    image. This branch defaults to `https://stackhub-oauth.onrender.com` and
    checks its health endpoint before writing the pin. For a different backend,
@@ -53,11 +55,12 @@ not call `auth.stackhub.cloud` for Pipes-backed mailboxes.
 ## Test on a Mac
 
 Redeploy the pinned DaMail candidate without removing volumes. Open it at
-`http://127.0.0.1` for StackHub device sign-in. Use **Sign in with StackHub**
+`http://damail.microstacks.local` for StackHub device sign-in. Use **Sign in with StackHub**
 or link StackHub from the existing owner's account settings. Start **Connect
 Gmail** soon after sign-in; the short-lived proof is bound to that local
-session and is cleared on restart. Use the same StackHub account on the
-hosted consent page, then select the Gmail mailbox you want to connect.
+session and is cleared on restart. Select the Gmail mailbox on Google's
+consent page. The popup returns to DaMail to finish the connection. The
+hosted StackHub session is not used for this flow.
 
 Existing Gmail accounts keep their current credentials until reauthorized.
 Reauthorize a test mailbox to move it to Pipes, then verify it gets new mail
