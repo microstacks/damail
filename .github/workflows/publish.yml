@@ -122,6 +122,9 @@ jobs:
             [[ "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]
             curl -fsS --proto '=https' --retry 2 --max-time 65 "$origin/api/damail/gmail/health" |
               jq -e '.ok == true and .provider == "workos-pipes"' >/dev/null
+            callback=$(curl -fsS --proto '=https' --max-time 20 -o /dev/null \
+              -w '%{http_code} %{redirect_url}' "$origin/api/gmail/callback")
+            [[ "$callback" == "303 $origin/api/gmail/complete" ]]
           fi
           jq --arg pin "$PINNED_IMAGE" --arg hash "$hash" --arg pipes "$origin" \
             '.image.name = $pin | .hash = $hash |

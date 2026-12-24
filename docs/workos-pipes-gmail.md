@@ -25,9 +25,10 @@ not call `auth.stackhub.cloud` for Pipes-backed mailboxes.
    connections can continue with their original scopes. If the Google app
    is in Testing, use a mailbox on its test-user list.
 3. In the WorkOS application Redirects allowlist, register
-   `https://stackhub-oauth.onrender.com/api/damail/gmail/callback` exactly,
-   alongside Inbox's existing callback. No DaMail localhost callback is used
-   for Pipes. See [WorkOS's secured callback requirements](https://workos.com/docs/pipes/securing-authorizations).
+   `https://stackhub-oauth.onrender.com/api/gmail/callback` exactly. Both
+   Inbox and DaMail use this one callback. No app-local callback is used for
+   Pipes. Leave StackHub's separate sign-in callback unchanged. See
+   [WorkOS's secured callback requirements](https://workos.com/docs/pipes/securing-authorizations).
 4. Add these to the existing StackHub OAuth staging backend and deploy the
    backend update. Use the existing database and WorkOS API key. Its public
    `APP_ORIGIN` must be the URL registered in step 3.
