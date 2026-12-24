@@ -13,10 +13,10 @@ index c325b7a..db53c5c 100644
 +# Optional StackHub HTTPS backend for separate Gmail consent and renewal via WorkOS Pipes.
 +# DAMAIL_WORKOS_PIPES_ORIGIN=https://stackhub-oauth.onrender.com
  COOKIE_SECURE=false
-
+ 
  # Docker 端口映射和镜像版本，默认 127.0.0.1:8787、latest
 diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
-index f67214f..a68ee8d 100644
+index f67214f..49c2a94 100644
 --- a/server/src/api/oauth.ts
 +++ b/server/src/api/oauth.ts
 @@ -1,8 +1,9 @@
@@ -25,23 +25,42 @@ index f67214f..a68ee8d 100644
 -import { readSession, requireSession, type AppEnv } from '../auth/index.js';
 +import { readSession, requireSession, sessionBinding, type AppEnv } from '../auth/index.js';
  import { audit } from '../lib/audit.js';
- import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, type OAuthProvider } from '../services/oauth.js';
+-import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, type OAuthProvider } from '../services/oauth.js';
 -import { GoogleBrokerError, googleBrokerOrigin } from '../services/google-broker.js';
++import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, takeBrokerHandoff, type OAuthProvider } from '../services/oauth.js';
 +import { GoogleBrokerError, googleBrokerOrigin, googlePipesTarget } from '../services/google-broker.js';
  import { syncEngine } from '../sync/engine.js';
  import { L } from '../i18n/index.js';
-
-@@ -36,8 +37,22 @@ export const oauthRoutes = new Hono<AppEnv>()
+ 
+@@ -28,6 +29,19 @@ export const oauthAdminRoutes = new Hono<AppEnv>()
+ 
+ /** 浏览器跳转的授权入口和回调（GET 导航，靠会话 cookie 和 state 绑定同一个用户） */
+ export const oauthRoutes = new Hono<AppEnv>()
++  .post('/google/start', requireSession(), async (c) => {
++    c.header('Cache-Control', 'no-store');
++    if (!googlePipesTarget) return c.json({});
++    try {
++      const accountId = Number(c.req.query('account')) || undefined;
++      const attempt = await beginBrokerLogin(c.var.auth.userId, sessionBinding(c), accountId);
++      if (!attempt.hasHandoff) return c.json({ error: 'Gmail authorization is unavailable. Please try again.' }, 503);
++      return c.json({ launch: attempt.id });
++    } catch (err) {
++      if (err instanceof GoogleBrokerError) return c.json({ error: err.message }, 503);
++      throw err;
++    }
++  })
+   .get('/:provider/start', requireSession(), async (c) => {
+     const p = providerOf(c);
+     if (!p) return c.notFound();
+@@ -36,8 +50,21 @@ export const oauthRoutes = new Hono<AppEnv>()
        if (p === 'google' && googleBrokerOrigin) {
          c.header('Cache-Control', 'no-store');
          c.header('Referrer-Policy', 'no-referrer');
 -        const attempt = await beginBrokerLogin(c.var.auth.userId, accountId);
 -        return c.redirect(back(p, { broker_attempt: attempt }));
-+        if (googlePipesTarget && c.req.header('sec-fetch-site') !== 'same-origin') {
-+          return c.redirect(back(p, { oauth_error: 'Start Gmail authorization from DaMail’s Mail accounts page.' }));
-+        }
-+        const attempt = await beginBrokerLogin(c.var.auth.userId, sessionBinding(c), accountId);
-+        if (googlePipesTarget && attempt.handoff) {
++        if (googlePipesTarget) {
++          const attempt = takeBrokerHandoff(c.req.query('launch') ?? '', c.var.auth.userId, sessionBinding(c));
++          if (!attempt) return c.redirect(back(p, { oauth_error: 'Start Gmail authorization from DaMail’s Mail accounts page.' }));
 +          const nonce = randomBytes(16).toString('base64url');
 +          // Send only the origin on the cross-site form POST, never the handoff secret in a URL.
 +          c.header('Referrer-Policy', 'origin');
@@ -52,11 +71,12 @@ index f67214f..a68ee8d 100644
 +              <noscript><button type="submit">Continue to Google</button></noscript>
 +            </form><script nonce="${nonce}">document.forms[0].submit()</script></html>`);
 +        }
++        const attempt = await beginBrokerLogin(c.var.auth.userId, sessionBinding(c), accountId);
 +        return c.redirect(back(p, { broker_attempt: attempt.id }));
        }
        return c.redirect(await oauthAuthorizeUrl(p, c.var.auth.userId, accountId));
      } catch (err) {
-@@ -50,7 +65,7 @@ export const oauthRoutes = new Hono<AppEnv>()
+@@ -50,7 +77,7 @@ export const oauthRoutes = new Hono<AppEnv>()
      c.header('Cache-Control', 'no-store');
      try {
        const userId = c.var.auth.userId;
@@ -106,7 +126,7 @@ index b7b5e4b..880744e 100644
 +    await next();
 +    if (!c.res.headers.has('Referrer-Policy')) c.header('Referrer-Policy', 'no-referrer');
 +  });
-
+ 
    // 审计：开放接口每次调用都记录，网页后台记录写操作（规则见 lib/audit.ts）
    app.use('/api/*', auditRequests('api'));
 diff --git a/server/src/auth/index.ts b/server/src/auth/index.ts
@@ -129,7 +149,7 @@ index 1769ab0..89e770d 100644
 -  return true;
 +  return sha256(token);
  }
-
+ 
  export function clearSession(c: Context) {
 diff --git a/server/src/auth/workos-device.ts b/server/src/auth/workos-device.ts
 index ca24499..fa432b2 100644
@@ -163,7 +183,7 @@ index ca24499..fa432b2 100644
 +      return { status: 'approved', subject: sub, email, accessToken } as const;
      },
    };
-
+ 
 diff --git a/server/src/auth/workos-mail-proof.ts b/server/src/auth/workos-mail-proof.ts
 new file mode 100644
 index 0000000..c1ed282
@@ -215,12 +235,12 @@ index e2b023d..fdb9904 100644
 +}
 +export const googlePipesTarget = pipesOrigin && `${pipesOrigin}/api/damail/gmail`;
 +export const googleBrokerOrigin = googlePipesTarget || legacyOrigin;
-
+ 
 -const installation = googleBrokerOrigin && createHmac('sha256', config.masterKey)
 -  .update(`damail/google-broker/v1/${googleBrokerOrigin}`).digest('base64url');
 +const installation = (target: string) => createHmac('sha256', config.masterKey)
 +  .update(`damail/google-broker/v1/${target}`).digest('base64url');
-
+ 
  export class GoogleBrokerError extends Error {
    constructor(readonly code = 'temporarily_unavailable') {
 -    super(code === 'invalid_grant'
@@ -233,7 +253,7 @@ index e2b023d..fdb9904 100644
 +        : L('谷歌授权代理暂时无法使用', 'The Google connection service is temporarily unavailable'));
    }
  }
-
+ 
 -async function request(path: string, init: RequestInit = {}): Promise<unknown> {
 -  if (!googleBrokerOrigin) throw new GoogleBrokerError();
 +async function request(target: string | undefined, path: string, init: RequestInit = {}): Promise<unknown> {
@@ -252,10 +272,10 @@ index e2b023d..fdb9904 100644
 @@ -46,47 +57,62 @@ function parse<T>(schema: z.ZodType<T>, body: unknown): T {
    return result.data;
  }
-
+ 
 -const authHeaders = () => ({ Authorization: `Bearer ${installation}` });
 +const authHeaders = (target: string) => ({ Authorization: `Bearer ${installation(target)}` });
-
+ 
 -export async function startGoogleBroker() {
 +export async function startGoogleBroker(accessProof?: string) {
 +  const target = googleBrokerOrigin;
@@ -287,7 +307,7 @@ index e2b023d..fdb9904 100644
    }
    return { ...result, verifier };
  }
-
+ 
 -export async function googleBrokerStatus(id: string) {
 +export async function googleBrokerStatus(id: string, target = googleBrokerOrigin) {
 +  if (!target) throw new GoogleBrokerError();
@@ -296,13 +316,13 @@ index e2b023d..fdb9904 100644
 +    await request(target, `/v1/google/attempts/${id}`, { headers: authHeaders(target) }));
    return status;
  }
-
+ 
  const tokenSchema = z.object({
    access_token: z.string().min(1), expires_in: z.number().int().positive(),
 -  refresh_token: z.string().regex(/^ib1\.[A-Za-z0-9_-]{40,8192}$/).optional(), scope: z.string().optional(),
 +  refresh_token: z.string().optional(), scope: z.string().optional(),
  });
-
+ 
 -export async function googleBrokerToken(params: Record<string, string>) {
 -  if (!installation) throw new GoogleBrokerError();
 -  const body = await request('/v1/google/token', {
@@ -326,9 +346,9 @@ index e2b023d..fdb9904 100644
 +  if (token.refresh_token !== undefined && !refreshPattern.test(token.refresh_token)) throw new GoogleBrokerError();
    return token;
  }
-
+ 
 diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
-index f8896c8..3bf771d 100644
+index f8896c8..790ccaf 100644
 --- a/server/src/services/oauth.ts
 +++ b/server/src/services/oauth.ts
 @@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
@@ -348,14 +368,14 @@ index f8896c8..3bf771d 100644
      tenant: c?.tenant || 'common',
      hasSecret: Boolean(c?.clientSecretEnc),
      secretHint: c?.clientSecretEnc ? maskSecret(decryptSecret(c.clientSecretEnc)) : null,
-@@ -151,21 +152,21 @@ export async function saveOAuthConfig(p: OAuthProvider, input: unknown) {
-
+@@ -151,21 +152,29 @@ export async function saveOAuthConfig(p: OAuthProvider, input: unknown) {
+ 
  type PendingAuth = { provider: OAuthProvider; userId: number; verifier: string; accountId?: number; expires: number };
  const pending = new Map<string, PendingAuth>();
 -type BrokerLogin = PendingAuth & { authorization: string; result?: Promise<Account> };
-+type BrokerLogin = PendingAuth & { authorization: string; session: string | null; result?: Promise<Account> };
++type BrokerLogin = PendingAuth & { authorization: string; handoff?: string; session: string | null; result?: Promise<Account> };
  const brokerLogins = new Map<string, BrokerLogin>();
-
+ 
 -export async function beginBrokerLogin(userId: number, accountId?: number) {
 +export async function beginBrokerLogin(userId: number, session: string | null, accountId?: number) {
    const now = Date.now();
@@ -365,19 +385,27 @@ index f8896c8..3bf771d 100644
 -  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, expires: now + 5 * 60_000 });
 -  return id;
 +  const { id, verifier, authorization, handoff } = await startGoogleBroker(workosMailProof(session));
-+  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, session, expires: now + 5 * 60_000 });
-+  return { id, authorization, handoff };
++  brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, handoff, session, expires: now + 5 * 60_000 });
++  return { id, hasHandoff: Boolean(handoff) };
  }
-
+ 
 -export async function finishBrokerLogin(id: string, userId: number, onLinked: (account: Account) => Promise<void>) {
-+export async function finishBrokerLogin(id: string, userId: number, session: string | null, onLinked: (account: Account) => Promise<void>) {
++export function takeBrokerHandoff(id: string, userId: number, session: string | null) {
    const entry = brokerLogins.get(id);
 -  if (!entry || entry.userId !== userId || entry.expires <= Date.now()) {
++  if (!entry?.handoff || entry.userId !== userId || !session || entry.session !== session || entry.expires <= Date.now()) return null;
++  const handoff = entry.handoff;
++  delete entry.handoff;
++  return { authorization: entry.authorization, handoff };
++}
++
++export async function finishBrokerLogin(id: string, userId: number, session: string | null, onLinked: (account: Account) => Promise<void>) {
++  const entry = brokerLogins.get(id);
 +  if (!entry || entry.userId !== userId || !session || entry.session !== session || entry.expires <= Date.now()) {
      throw new ActionError(L('授权已过期，请重新发起', 'Authorization expired; start again'), 404);
    }
    if (!entry.result) {
-@@ -415,10 +416,8 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+@@ -415,10 +424,8 @@ async function refreshAccessToken(accountId: number): Promise<string> {
    try {
      const params = { grant_type: 'refresh_token', refresh_token: stored.refreshToken };
      if (stored.brokerOrigin) {
@@ -391,7 +419,7 @@ index f8896c8..3bf771d 100644
        t = await tokenRequest(p, params, account.proxyId);
      }
 diff --git a/server/test/workos-device.test.ts b/server/test/workos-device.test.ts
-index d7860bd..05aa26a 100644
+index d7860bd..7b27146 100644
 --- a/server/test/workos-device.test.ts
 +++ b/server/test/workos-device.test.ts
 @@ -1,10 +1,9 @@
@@ -412,7 +440,7 @@ index d7860bd..05aa26a 100644
    assert.equal(workosDeviceConfig(issuer, 'client_test', 'http://127.0.0.1')?.origin, 'http://127.0.0.1');
 +  assert.equal(workosDeviceConfig(issuer, 'client_test', 'http://damail.microstacks.local')?.origin, 'http://damail.microstacks.local');
  });
-
+ 
 -test('device sign-in provisions or verifies one DaMail owner without touching mailbox access', async (t) => {
 -  const base = 'http://127.0.0.1';
 +test('DaMail signs in separately, links Gmail over Pipes, and refreshes the saved mailbox', async (t) => {
@@ -457,7 +485,7 @@ index d7860bd..05aa26a 100644
 -    DAMAIL_WORKOS_ISSUER: issuer, DAMAIL_WORKOS_CLIENT_ID: clientId,
 +    DAMAIL_WORKOS_ISSUER: issuer, DAMAIL_WORKOS_CLIENT_ID: clientId, DAMAIL_WORKOS_PIPES_ORIGIN: stackhub,
    });
-
+ 
    const keys = await generateKeyPair('RS256', { extractable: true });
 @@ -66,8 +81,42 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    let subject = 'user_owner';
@@ -505,7 +533,7 @@ index d7860bd..05aa26a 100644
 @@ -91,10 +140,11 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
      return Response.json({ id_token: token, access_token: 'not-retained', refresh_token: 'not-retained' });
    });
-
+ 
 -  const { authRoutes } = await import('../src/api/auth.js');
 -  const { pool } = await import('../src/db/index.js');
 +  const { createApp } = await import('../src/app.js');
@@ -517,7 +545,7 @@ index d7860bd..05aa26a 100644
    const cookie = (response: Response, name: string) =>
      response.headers.getSetCookie().map((part) => part.split(';')[0]!).find((part) => part.startsWith(`${name}=`) && !part.endsWith('='));
    const request = (resource: string, body?: unknown, cookies: (string | undefined)[] = [], origin = base) => app.request(
-@@ -134,6 +184,36 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -134,6 +184,47 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    const session = cookie(approval, 'dm_session');
    assert(session);
    assert.equal((await approval.json()).status, 'signed-in');
@@ -526,11 +554,19 @@ index d7860bd..05aa26a 100644
 +  const { startGoogleBroker, googleBrokerToken } = await import('../src/services/google-broker.js');
 +  const binding = createHash('sha256').update(session.slice('dm_session='.length)).digest('hex');
 +  await assert.rejects(startGoogleBroker(workosMailProof('another-session')), /sign in with StackHub/);
-+  const crossSite = await app.request(`${base}/api/oauth/google/start`, { headers: { Cookie: session, 'Sec-Fetch-Site': 'cross-site' } });
-+  assert.equal(crossSite.status, 302);
-+  assert.match(crossSite.headers.get('location') || '', /oauth_error=/);
++  const gmailStart = `${base}/api/oauth/google/start`;
++  const unprepared = await app.request(gmailStart, { headers: { Cookie: session } });
++  assert.equal(unprepared.status, 302);
++  assert.match(unprepared.headers.get('location') || '', /oauth_error=/);
++  const forgedForm = await app.request(gmailStart, { method: 'POST', headers: { Cookie: session } });
++  assert.equal(forgedForm.status, 403);
 +  assert.equal(installation, null);
-+  const consent = await app.request(`${base}/api/oauth/google/start`, { headers: { Cookie: session, 'Sec-Fetch-Site': 'same-origin' } });
++  const prepare = await app.request(gmailStart, { method: 'POST', headers: { Cookie: session, 'x-damail': '1' } });
++  assert.equal(prepare.status, 200);
++  assert.deepEqual(await prepare.json(), { launch: attemptKey });
++  const launch = `${gmailStart}?launch=${attemptKey}`;
++  assert.equal((await app.request(launch)).status, 401);
++  const consent = await app.request(launch, { headers: { Cookie: session } });
 +  assert.equal(consent.status, 200);
 +  assert.equal(consent.headers.get('referrer-policy'), 'origin');
 +  const form = await consent.text();
@@ -538,6 +574,9 @@ index d7860bd..05aa26a 100644
 +  assert(form.includes(`name="handoff" value="${handoff}"`));
 +  assert(form.includes('document.forms[0].submit()'));
 +  assert(!form.includes('not-retained'));
++  const replay = await app.request(launch, { headers: { Cookie: session } });
++  assert.equal(replay.status, 302);
++  assert.match(replay.headers.get('location') || '', /oauth_error=/);
 +  const result = await app.request(`${base}/api/oauth/google/broker`, { method: 'POST',
 +    headers: { Cookie: session, 'Content-Type': 'application/json', 'x-damail': '1' },
 +    body: JSON.stringify({ attempt: attemptKey }),
@@ -554,7 +593,7 @@ index d7860bd..05aa26a 100644
    const ownerStatus = await (await request('status', undefined, [session])).json();
    assert.equal(ownerStatus.user.username, 'owner');
    assert.equal(ownerStatus.workosLinked, true);
-@@ -179,4 +259,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
+@@ -179,4 +270,7 @@ test('device sign-in provisions or verifies one DaMail owner without touching ma
    const signedIn = await poll(signIn);
    assert.equal((await (await request('status', undefined, [cookie(signedIn, 'dm_session')])).json()).user.username, 'existing');
    assert.equal((await request('login', { username: 'existing', password: seed })).status, 200);
@@ -573,12 +612,12 @@ index 8005ff3..327283d 100644
 -  return attempt ? <BrokerConnect attempt={attempt} /> : <AuthorizationResult />;
 +  return attempt ? <BrokerConnect attempt={attempt} returned={params.get('pipes_returned') === '1'} /> : <AuthorizationResult />;
  }
-
+ 
 -function BrokerConnect({ attempt }: { attempt: string }) {
 +function BrokerConnect({ attempt, returned }: { attempt: string; returned: boolean }) {
    const navigate = useNavigate();
    const [authorization, setAuthorization] = useState<string>();
-
+ 
 @@ -55,7 +55,7 @@ function BrokerConnect({ attempt }: { attempt: string }) {
        <Card>
          <Flex vertical align="center" gap={16}>
@@ -588,3 +627,32 @@ index 8005ff3..327283d 100644
              <Button type="primary" href={authorization} target="_blank" rel="noopener noreferrer">{t.oauthApps.continueWithGoogle}</Button>
            ) : <Spin />}
          </Flex>
+diff --git a/web/src/pages/settings/OAuth.tsx b/web/src/pages/settings/OAuth.tsx
+index 5e2c357..63f305c 100644
+--- a/web/src/pages/settings/OAuth.tsx
++++ b/web/src/pages/settings/OAuth.tsx
+@@ -90,8 +90,22 @@ export function useOAuthConfig(provider: OAuthProvider, enabled = true) {
+ }
+ 
+ /** 在新标签页打开服务商登录页，原页面不动；accountId 表示给已有账户重新授权 */
+-export function startOAuth(provider: OAuthProvider, accountId?: number) {
+-  window.open(`/api/oauth/${provider}/start${accountId ? `?account=${accountId}` : ''}`, '_blank', 'noopener');
++export async function startOAuth(provider: OAuthProvider, accountId?: number) {
++  const start = `/api/oauth/${provider}/start${accountId ? `?account=${accountId}` : ''}`;
++  if (provider !== 'google') {
++    window.open(start, '_blank', 'noopener');
++    return;
++  }
++  const popup = window.open('', '_blank');
++  if (!popup) return;
++  popup.opener = null;
++  try {
++    const { launch } = await api<{ launch?: string }>(start, { method: 'POST' });
++    popup.location.replace(launch ? `/api/oauth/google/start?${new URLSearchParams({ launch })}` : start);
++  } catch (error) {
++    const params = new URLSearchParams({ provider, oauth_error: error instanceof Error ? error.message : t.common.requestFailed(503) });
++    popup.location.replace(`/oauth/result?${params}`);
++  }
+ }
+ 
+ export type OAuthResult = { ok: true; email: string | null } | { ok: false; error: string };
