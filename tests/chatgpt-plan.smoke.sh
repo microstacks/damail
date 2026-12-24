@@ -74,6 +74,16 @@ for (const code of ['default-client', 'without-secret', 'with-secret']) {
   assert.equal(callback.status, 302);
   assert.equal(new URL(callback.headers.get('location'), base).searchParams.get('oauth_error'), 'exchange_fixture_' + code);
 }
+const outlookConfig = await request('/api/admin/oauth/microsoft', {
+  method: 'PUT', headers, body: JSON.stringify({ clientId: 'outlook-smoke-client', tenant: 'common' }),
+});
+assert.equal(outlookConfig.status, 200);
+const outlookLaunch = await request('/api/oauth/microsoft/start', { headers });
+assert.equal(outlookLaunch.status, 302);
+const outlook = new URL(outlookLaunch.headers.get('location'));
+assert.equal(outlook.origin, 'https://login.microsoftonline.com');
+assert.equal(outlook.searchParams.get('redirect_uri'), 'http://127.0.0.1/api/oauth/microsoft/callback');
+assert.equal(outlook.searchParams.get('code_challenge_method'), 'S256');
 const start = async () => {
   const response = await request(root + '/start', { method: 'POST', headers, body: '{}' });
   assert.equal(response.status, 200);

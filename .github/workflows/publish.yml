@@ -53,12 +53,22 @@ jobs:
           git init --quiet "$source"
           git -C "$source" fetch --depth=1 https://github.com/gopkg-dev/damail.git "$UPSTREAM_REV"
           git -C "$source" checkout --detach FETCH_HEAD
-          git -C "$source" apply --check "$PWD/damail.patch" "$PWD/workos-device.patch"
-          git -C "$source" apply "$PWD/damail.patch" "$PWD/workos-device.patch"
+          for patch in damail.patch workos-device.patch codex-device.patch; do
+            git -C "$source" apply "$PWD/$patch"
+          done
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
             --tag "$IMAGE:build-$GITHUB_RUN_ID-$ARCH" "$source"
+      - name: Test the platform image before publishing the index
+        env:
+          ARCH: ${{ matrix.arch }}
+          DAMAIL_DOCKER_CONTEXT: default
+        run: |
+          tag="$IMAGE:build-$GITHUB_RUN_ID-$ARCH"
+          docker pull "$tag"
+          sh tests/codex-device.smoke.sh "$tag"
+          bash tests/chatgpt-plan.smoke.sh "$tag"
 
   publish:
     needs: build
@@ -110,8 +120,8 @@ jobs:
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add -- .block
-            git commit -m 'Pin the published DaMail WorkOS image'
+            git commit -m 'Pin the published DaMail image'
             git push origin "HEAD:$GITHUB_REF"
           fi
-          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" 127.0.0.1`\n' \
+          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s"`\n' \
             "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

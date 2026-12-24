@@ -1,0 +1,717 @@
+diff --git a/Dockerfile b/Dockerfile
+index 6f524e0..7badb8a 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -18,6 +18,7 @@ RUN --mount=type=bind,target=/repo \
+ RUN pnpm --filter server build && pnpm --filter web build
+
+ FROM node:22-alpine
++RUN npm install --global --no-audit --no-fund @openai/codex@0.180.0 && codex --version
+ WORKDIR /app
+ ENV NODE_ENV=production \
+     DATA_DIR=/data \
+diff --git a/server/src/api/assistant.ts b/server/src/api/assistant.ts
+index 0a0cef0..c26bca9 100644
+--- a/server/src/api/assistant.ts
++++ b/server/src/api/assistant.ts
+@@ -6,9 +6,10 @@ import type { AssistantMessage, AssistantStep } from '../db/schema.js';
+ import { L } from '../i18n/index.js';
+ import { EFFORTS, getAiSettings, getAssistantAiConfig } from '../services/ai.js';
+ import { checkAiBudget } from '../services/ai-budget.js';
+-import { runAssistant, type AssistantEvent } from '../services/assistant.js';
++import { runAssistant, type AssistantEvent, type ChatGPTSelection } from '../services/assistant.js';
+ import { ActionError } from '../services/actions.js';
+ import { CHATGPT_CHANNEL, chatgptModelAccess, chatgptStatus } from '../services/chatgpt-plan.js';
++import { codexModelAccess, codexStatus, useCodexPlan } from '../services/codex-plan.js';
+ import { getThreadSubject } from '../services/mail.js';
+ import {
+   createConversation,
+@@ -55,8 +56,12 @@ export const assistantRoutes = new Hono<AppEnv>()
+     // 对话框里的模型下拉：各渠道的模型，以及模型配置里助手默认用的模型
+     const s = await getAiSettings();
+     const { enabled, channelId, model, provider, effort } = await getAssistantAiConfig();
+-    const connection = await chatgptStatus(c.var.auth.userId);
+-    const access = connection.connected ? await chatgptModelAccess(c.var.auth.userId).catch(() => undefined) : undefined;
++    const codex = useCodexPlan(c.req.header('Host'));
++    const uid = c.var.auth.userId;
++    const connection = codex ? await codexStatus(uid).catch(() => ({ enabled: true, connected: false })) : await chatgptStatus(uid);
++    const access = connection.connected
++      ? await (codex ? codexModelAccess(uid) : chatgptModelAccess(uid)).catch(() => undefined)
++      : undefined;
+     const channels = s.channels.map(({ id, name, provider, models }) => ({ id, name, provider, models }));
+     if (access?.models.length) {
+       channels.push({ id: CHATGPT_CHANNEL, name: 'ChatGPT plan', provider: 'openai-responses', models: access.models });
+@@ -95,11 +100,20 @@ export const assistantRoutes = new Hono<AppEnv>()
+     const { conversationId, content, channelId, model, effort, context } = chatInput.parse(await c.req.json());
+     const userId = c.var.auth.userId;
+     const auth = c.var.auth;
++    const codex = useCodexPlan(c.req.header('Host'));
+     const { enabled, channelId: configuredChannel } = await getAssistantAiConfig();
+     const planRequested = channelId === CHATGPT_CHANNEL ||
+-      (!channelId && (!enabled || !configuredChannel) && (await chatgptStatus(userId)).connected);
+-    let chatgpt: { access: string; model: string } | undefined;
+-    if (planRequested) {
++      (!channelId && (!enabled || !configuredChannel) && (codex
++        ? await codexStatus(userId).catch(() => ({ connected: false }))
++        : await chatgptStatus(userId)).connected);
++    let chatgpt: ChatGPTSelection | undefined;
++    if (planRequested && codex) {
++      const access = await codexModelAccess(userId);
++      if (!access) throw new ActionError('Connect ChatGPT under Models first.', 409);
++      const selected = model || access.models[0];
++      if (!selected || !access.models.includes(selected)) throw new ActionError('Choose an available ChatGPT model.', 400);
++      chatgpt = { codex: true, model: selected };
++    } else if (planRequested) {
+       const access = await chatgptModelAccess(userId);
+       if (!access) throw new ActionError('Connect an eligible ChatGPT plan under Models first.', 409);
+       const selected = model || access.models[0];
+diff --git a/server/src/api/chatgpt-plan.ts b/server/src/api/chatgpt-plan.ts
+index 6862ce6..530cbb8 100644
+--- a/server/src/api/chatgpt-plan.ts
++++ b/server/src/api/chatgpt-plan.ts
+@@ -1,17 +1,35 @@
+ import { Hono } from 'hono';
+ import { z } from 'zod';
+-import { readSession, requireSession, type AppEnv } from '../auth/index.js';
++import { readSession, requireSession, sessionBinding, type AppEnv } from '../auth/index.js';
++import { codexBrowserOrigin } from '../lib/browser-origin.js';
++import { ActionError } from '../services/actions.js';
+ import { CHATGPT_CALLBACK, chatgptStatus, disconnectChatgpt, finishChatgpt, startChatgpt } from '../services/chatgpt-plan.js';
++import { cancelCodexLogin, codexStatus, disconnectCodex, startCodexLogin, useCodexPlan } from '../services/codex-plan.js';
+
+ export const chatgptAdminRoutes = new Hono<AppEnv>()
+   .use('/chatgpt-plan/*', requireSession())
+-  .get('/chatgpt-plan/status', async (c) => c.json(await chatgptStatus(c.var.auth.userId)))
++  .use('/chatgpt-plan/*', async (c, next) => {
++    c.header('Cache-Control', 'no-store');
++    if (useCodexPlan(c.req.header('Host')) && c.req.method !== 'GET' && c.req.header('Origin') !== codexBrowserOrigin()) {
++      throw new ActionError('Use the configured DaMail browser origin.', 403);
++    }
++    await next();
++  })
++  .get('/chatgpt-plan/status', async (c) => c.json(useCodexPlan(c.req.header('Host'))
++    ? await codexStatus(c.var.auth.userId, sessionBinding(c))
++    : await chatgptStatus(c.var.auth.userId)))
+   .post('/chatgpt-plan/start', async (c) => {
++    if (useCodexPlan(c.req.header('Host'))) return c.json(await startCodexLogin(c.var.auth.userId, sessionBinding(c)!));
+     const { different } = z.object({ different: z.boolean().optional() }).parse(await c.req.json());
+-    c.header('Cache-Control', 'no-store');
+     return c.json(await startChatgpt(c.var.auth.userId, different ?? false));
+   })
+-  .delete('/chatgpt-plan/session', async (c) => c.json(await disconnectChatgpt(c.var.auth.userId)));
++  .delete('/chatgpt-plan/pending', async (c) => {
++    if (!useCodexPlan(c.req.header('Host'))) throw new ActionError('No Codex device login on this origin.', 404);
++    return c.json(await cancelCodexLogin(c.var.auth.userId, sessionBinding(c)!));
++  })
++  .delete('/chatgpt-plan/session', async (c) => c.json(useCodexPlan(c.req.header('Host'))
++    ? await disconnectCodex(c.var.auth.userId)
++    : await disconnectChatgpt(c.var.auth.userId)));
+
+ // Keep callback parameters out of DaMail's /api request logger and audit trail.
+ export const chatgptCallbackRoutes = new Hono<AppEnv>().get(CHATGPT_CALLBACK, async (c) => {
+diff --git a/server/src/api/workos-device.ts b/server/src/api/workos-device.ts
+index 03e32da..989e0b2 100644
+--- a/server/src/api/workos-device.ts
++++ b/server/src/api/workos-device.ts
+@@ -10,6 +10,7 @@ import { db } from '../db/index.js';
+ import { settings, users } from '../db/schema.js';
+ import { isLocale, rememberUserLocale, t } from '../i18n/index.js';
+ import { audit } from '../lib/audit.js';
++import { codexBrowserOrigin } from '../lib/browser-origin.js';
+ import { hashPassword, sha256 } from '../lib/crypto.js';
+
+ const setup = workosDeviceConfig(process.env.DAMAIL_WORKOS_ISSUER, process.env.DAMAIL_WORKOS_CLIENT_ID, config.publicUrl);
+@@ -48,7 +49,10 @@ export function workosDeviceRoutes(verifyOwner: (c: Context, user: typeof users.
+
+   routes.use('*', async (c, next) => {
+     c.header('Cache-Control', 'no-store');
+-    if (c.req.header('Origin') !== origin || c.req.header('x-damail') !== '1') return c.json({ error: 'Forbidden' }, 403);
++    const requestOrigin = c.req.header('Origin');
++    const browser = codexBrowserOrigin();
++    const localBrowser = browser && requestOrigin === browser && c.req.header('Host') === 'damail.microstacks.local';
++    if ((!localBrowser && requestOrigin !== origin) || c.req.header('x-damail') !== '1') return c.json({ error: 'Forbidden' }, 403);
+     await next();
+   });
+
+diff --git a/server/src/index.ts b/server/src/index.ts
+index c0a27ad..bb7da1f 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -7,6 +7,7 @@ import { purgeAuditLogs } from './lib/audit.js';
+ import { purgeExpiredOAuthPayloads } from './oauth/adapter.js';
+ import { loadMcpOAuthSettings } from './oauth/settings.js';
+ import { seedLocalAiChannel } from './services/ai.js';
++import { stopCodex } from './services/codex-plan.js';
+ import { startFollowUps, stopFollowUps } from './services/followups.js';
+ import { startJobs, stopJobs } from './services/jobs.js';
+ import { backfillListInfo } from './services/subscriptions.js';
+@@ -64,6 +65,7 @@ const rawGc = setInterval(runRawGc, 24 * 3600_000);
+ async function shutdown(signal: string) {
+   console.log(`[app] 收到 ${signal}，正在关闭…`);
+   server.close();
++  stopCodex();
+   clearInterval(oauthPurge);
+   clearInterval(auditPurge);
+   clearTimeout(rawGcFirst);
+diff --git a/server/src/lib/browser-origin.ts b/server/src/lib/browser-origin.ts
+new file mode 100644
+index 0000000..3c742dd
+--- /dev/null
++++ b/server/src/lib/browser-origin.ts
+@@ -0,0 +1,5 @@
++const local = 'http://damail.microstacks.local';
++
++export function codexBrowserOrigin() {
++  return process.env.DAMAIL_BROWSER_ORIGIN === local ? local : undefined;
++}
+diff --git a/server/src/services/assistant.ts b/server/src/services/assistant.ts
+index ccfbb10..87eddd9 100644
+--- a/server/src/services/assistant.ts
++++ b/server/src/services/assistant.ts
+@@ -10,6 +10,7 @@ import { prompt } from './catalog.js';
+ import { ActionError } from './actions.js';
+ import { AiError, anthropicClient, CATEGORIES, getAssistantAiConfig, openaiClient, openaiErrorMessage, type AssistantOverride } from './ai.js';
+ import { CHATGPT_CHANNEL, CHATGPT_RESOURCE } from './chatgpt-plan.js';
++import { runCodexTurn } from './codex-plan.js';
+ import { acquireAiSlot, noteAiSuccess, noteRateLimited, parseRetryAfter } from './ai-limit.js';
+ import { costOf, recordAiRequest, setAnthropicUsage, setOpenAIResponsesUsage, setOpenAIUsage, type AiUsage } from './ai-usage.js';
+
+@@ -28,6 +29,7 @@ import { TZ, latestReport } from './reports.js';
+  */
+
+ export type ChatTurn = { role: 'user' | 'assistant'; content: string };
++export type ChatGPTSelection = { access: string; model: string } | { codex: true; model: string };
+
+ export type AssistantEvent =
+   | { type: 'model'; model: string; channelName: string | null }
+@@ -310,8 +312,22 @@ export async function runAssistant(
+   emit: Emit,
+   signal: AbortSignal,
+   override?: AssistantOverride,
+-  opts: { conversationId?: number; chatgpt?: { access: string; model: string } } = {},
++  opts: { conversationId?: number; chatgpt?: ChatGPTSelection } = {},
+ ) {
++  if (opts.chatgpt && 'codex' in opts.chatgpt) {
++    emit({ type: 'model', model: opts.chatgpt.model, channelName: 'ChatGPT plan' });
++    return runCodexTurn({
++      userId: auth.userId, model: opts.chatgpt.model, effort: override?.effort, signal,
++      system: await systemPrompt(),
++      input: 'DaMail conversation history (role and content), including the latest user request:\n' +
++        JSON.stringify(history.slice(-20).map((turn) => ({ ...turn, content: turn.content.slice(0, 20_000) }))),
++      tools: Object.entries(tools).map(([name, tool]) => ({
++        type: 'function', name, description: tool.description, inputSchema: z.toJSONSchema(tool.schema),
++      })),
++      tool: (id, name, args) => execTool(auth, id, name, args, emit),
++      onText: (delta) => emit({ type: 'text', delta }),
++    });
++  }
+   const session = `assistant:${opts.conversationId ?? randomUUID()}`;
+   // The ChatGPT catalog is validated by the chat route, not by the saved channel list.
+   const c: AssistantConfig = opts.chatgpt
+diff --git a/server/src/services/codex-plan.ts b/server/src/services/codex-plan.ts
+new file mode 100644
+index 0000000..568fa7a
+--- /dev/null
++++ b/server/src/services/codex-plan.ts
+@@ -0,0 +1,239 @@
++import { mkdirSync } from 'node:fs';
++import { join } from 'node:path';
++import { z } from 'zod';
++import { config } from '../config.js';
++import { codexBrowserOrigin } from '../lib/browser-origin.js';
++import { ActionError } from './actions.js';
++import { CodexRpc } from './codex-rpc.js';
++
++const deviceUrl = 'https://auth.openai.com/codex/device';
++const loginWindow = 15 * 60_000;
++const account = z.object({ account: z.object({ type: z.string(), email: z.string().nullish() }).nullable() });
++const models = z.object({
++  data: z.array(z.object({ model: z.string().min(1), displayName: z.string(), hidden: z.boolean(), isDefault: z.boolean() })),
++  nextCursor: z.string().nullish(),
++});
++const login = z.object({
++  type: z.literal('chatgptDeviceCode'), loginId: z.string().min(1),
++  verificationUrl: z.literal(deviceUrl), userCode: z.string().regex(/^[a-z0-9-]{4,32}$/i),
++});
++const loginResult = z.object({ loginId: z.string().nullable(), success: z.boolean() });
++type Login = { id: string; binding: string; timer: NodeJS.Timeout; state: 'pending' | 'failed' | 'connected' };
++type Catalog = { models: string[]; displayNames: Record<string, string> };
++type Runtime = {
++  rpc: CodexRpc; ready: Promise<void>; login?: Login; starting: boolean; turning: boolean; signingOut: boolean;
++  catalog?: { until: number; value: Catalog }; onTurnEvent?: (method: string, params: unknown) => void;
++};
++const runtimes = new Map<number, Runtime>();
++
++export function useCodexPlan(host: string | undefined) {
++  return process.env.DAMAIL_CHATGPT_PLAN === 'true' && !!codexBrowserOrigin() && host === 'damail.microstacks.local';
++}
++
++async function runtime(userId: number) {
++  let current = runtimes.get(userId);
++  if (!current) {
++    const home = join(config.dataDir, 'codex', String(userId));
++    const cwd = join(home, 'workspace');
++    mkdirSync(cwd, { recursive: true, mode: 0o700 });
++    const rpc = new CodexRpc(home, cwd);
++    const created: Runtime = { rpc, ready: rpc.initialize(), starting: false, turning: false, signingOut: false };
++    runtimes.set(userId, created);
++    rpc.onEvent = (method, params) => {
++      if (method === 'account/login/completed') {
++        const result = loginResult.safeParse(params);
++        const attempt = created.login;
++        if (result.success && attempt && result.data.loginId === attempt.id && attempt.state === 'pending') {
++          clearTimeout(attempt.timer);
++          attempt.state = result.data.success ? 'connected' : 'failed';
++          created.catalog = undefined;
++        }
++      }
++      if (method === 'account/updated') created.catalog = undefined;
++      created.onTurnEvent?.(method, params);
++    };
++    rpc.onStop = () => {
++      if (created.login) clearTimeout(created.login.timer);
++      created.onTurnEvent?.('client/exited', {});
++      if (runtimes.get(userId) === created) runtimes.delete(userId);
++    };
++    current = created;
++  }
++  try {
++    await current.ready;
++  } catch {
++    current.rpc.stop();
++    throw new ActionError('Codex App Server did not start.', 502);
++  }
++  return current;
++}
++
++async function readAccount(current: Runtime) {
++  return account.parse(await current.rpc.request('account/read', { refreshToken: false })).account;
++}
++
++export async function codexStatus(userId: number, binding?: string | null) {
++  const current = await runtime(userId);
++  const identity = await readAccount(current);
++  const connected = identity?.type === 'chatgpt';
++  const loginState = current.login && current.login.binding === binding ? current.login.state : undefined;
++  return { enabled: true, device: true, connected, email: connected ? identity?.email : undefined, loginState };
++}
++
++export async function startCodexLogin(userId: number, binding: string) {
++  const current = await runtime(userId);
++  if (current.starting || current.turning || current.signingOut || current.login?.state === 'pending') {
++    throw new ActionError('Another ChatGPT operation is in progress.', 409);
++  }
++  current.starting = true;
++  try {
++    if ((await readAccount(current))?.type === 'chatgpt') throw new ActionError('Disconnect ChatGPT before connecting another account.', 409);
++    const result = login.parse(await current.rpc.request('account/login/start', { type: 'chatgptDeviceCode' }, 30_000));
++    const timer = setTimeout(() => {
++      const attempt = current.login;
++      if (attempt?.id !== result.loginId || attempt.state !== 'pending') return;
++      attempt.state = 'failed';
++      void current.rpc.request('account/login/cancel', { loginId: attempt.id }).catch(() => current.rpc.stop());
++    }, loginWindow);
++    timer.unref();
++    current.login = { id: result.loginId, binding, timer, state: 'pending' };
++    return { verificationUrl: result.verificationUrl, userCode: result.userCode, expiresIn: loginWindow / 1000 };
++  } finally {
++    current.starting = false;
++  }
++}
++
++export async function cancelCodexLogin(userId: number, binding: string) {
++  const current = runtimes.get(userId);
++  const attempt = current?.login;
++  if (!current || !attempt || attempt.binding !== binding || attempt.state !== 'pending') return { ok: true };
++  attempt.state = 'failed';
++  clearTimeout(attempt.timer);
++  await current.rpc.request('account/login/cancel', { loginId: attempt.id }).catch(() => current.rpc.stop());
++  return { ok: true };
++}
++
++export async function disconnectCodex(userId: number) {
++  const current = await runtime(userId);
++  if (current.turning || current.starting || current.signingOut || current.login?.state === 'pending') {
++    throw new ActionError('Finish the active ChatGPT operation first.', 409);
++  }
++  current.signingOut = true;
++  try {
++    await current.rpc.request('account/logout');
++    current.catalog = undefined;
++    current.login = undefined;
++    return { revoked: false };
++  } finally {
++    current.signingOut = false;
++  }
++}
++
++export async function codexModelAccess(userId: number): Promise<Catalog | undefined> {
++  const current = await runtime(userId);
++  if ((await readAccount(current))?.type !== 'chatgpt') return undefined;
++  if (current.catalog && current.catalog.until > Date.now()) return current.catalog.value;
++  const catalog: z.infer<typeof models>['data'] = [];
++  let cursor: string | null | undefined;
++  for (let page = 0; page < 5; page++) {
++    const list: z.infer<typeof models> = models.parse(await current.rpc.request('model/list', { includeHidden: false, limit: 100, cursor }));
++    catalog.push(...list.data.filter((entry) => !entry.hidden));
++    cursor = list.nextCursor;
++    if (!cursor) break;
++  }
++  catalog.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
++  const value = {
++    models: [...new Set(catalog.map((entry) => entry.model))],
++    displayNames: Object.fromEntries(catalog.map((entry) => [entry.model, entry.displayName || entry.model])),
++  };
++  current.catalog = { until: Date.now() + 300_000, value };
++  return value;
++}
++
++const threadStart = z.object({ thread: z.object({ id: z.string() }) });
++const turnStart = z.object({ turn: z.object({ id: z.string() }) });
++const turnEvent = z.object({ threadId: z.string(), turn: z.object({ status: z.string() }) });
++const deltaEvent = z.object({ threadId: z.string(), delta: z.string() });
++const toolRequest = z.object({ threadId: z.string(), callId: z.string(), tool: z.string(), arguments: z.unknown() });
++type Tool = { type: 'function'; name: string; description: string; inputSchema: Record<string, unknown> };
++
++export async function runCodexTurn(opts: {
++  userId: number; model: string; system: string; input: string; effort?: string | null; signal: AbortSignal;
++  tools: Tool[]; tool: (id: string, name: string, args: unknown) => Promise<{ ok: boolean; content: string }>;
++  onText: (delta: string) => void;
++}) {
++  const current = await runtime(opts.userId);
++  if (current.turning || current.signingOut || current.starting || current.login?.state === 'pending') {
++    throw new ActionError('Another ChatGPT operation is in progress.', 409);
++  }
++  current.turning = true;
++  let threadId: string | undefined;
++  let turnId: string | undefined;
++  let textLength = 0;
++  const calls = new Set<string>();
++  const bounded = AbortSignal.any([opts.signal, AbortSignal.timeout(180_000)]);
++  try {
++    if ((await readAccount(current))?.type !== 'chatgpt') throw new ActionError('Connect ChatGPT under Models first.', 409);
++    bounded.throwIfAborted();
++    threadId = threadStart.parse(await current.rpc.request('thread/start', {
++      cwd: current.rpc.cwd, model: opts.model, approvalPolicy: 'never', sandbox: 'read-only',
++      ephemeral: true, developerInstructions: opts.system, dynamicTools: opts.tools,
++    })).thread.id;
++    let resolve!: () => void;
++    let reject!: (error: Error) => void;
++    const done = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
++    // A server notification can arrive before the turn/start reply.
++    void done.catch(() => {});
++    current.onTurnEvent = (method, value) => {
++      if (method === 'client/exited') reject(new Error('Codex App Server exited during the reply.'));
++      if (method === 'item/agentMessage/delta') {
++        const parsed = deltaEvent.safeParse(value);
++        if (parsed.success && parsed.data.threadId === threadId && !bounded.aborted) {
++          textLength += parsed.data.delta.length;
++          opts.onText(parsed.data.delta);
++        }
++      }
++      if (method === 'turn/completed') {
++        const parsed = turnEvent.safeParse(value);
++        if (parsed.success && parsed.data.threadId === threadId) {
++          if (parsed.data.turn.status === 'completed') resolve();
++          else reject(new Error('ChatGPT could not complete this reply. Check your Codex access or try again.'));
++        }
++      }
++    };
++    current.rpc.onTool = async (value) => {
++      const parsed = toolRequest.safeParse(value);
++      const call = parsed.success ? parsed.data : undefined;
++      const accept = call && call.threadId === threadId && !bounded.aborted && calls.size < 24 &&
++        !calls.has(call.callId) && opts.tools.some((tool) => tool.name === call.tool);
++      if (!accept) return { success: false, contentItems: [{ type: 'inputText', text: 'Tool request denied.' }] };
++      calls.add(call.callId);
++      const result = await opts.tool(call.callId, call.tool, call.arguments);
++      return { success: result.ok, contentItems: [{ type: 'inputText', text: result.content }] };
++    };
++    const abort = () => reject(new Error('ChatGPT reply was interrupted or timed out.'));
++    bounded.addEventListener('abort', abort, { once: true });
++    try {
++      bounded.throwIfAborted();
++      turnId = turnStart.parse(await current.rpc.request('turn/start', {
++        threadId, input: [{ type: 'text', text: opts.input, textElements: [] }], ...(opts.effort ? { effort: opts.effort } : {}),
++      })).turn.id;
++      await done;
++      if (!textLength) throw new Error('ChatGPT finished without sending a reply.');
++    } finally {
++      bounded.removeEventListener('abort', abort);
++    }
++  } finally {
++    current.rpc.onTool = undefined;
++    current.onTurnEvent = undefined;
++    if (threadId && turnId && bounded.aborted) {
++      await current.rpc.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => current.rpc.stop());
++    }
++    if (threadId) await current.rpc.request('thread/unsubscribe', { threadId }, 3000).catch(() => current.rpc.stop());
++    current.turning = false;
++  }
++}
++
++export function stopCodex() {
++  for (const current of runtimes.values()) current.rpc.stop();
++}
+diff --git a/server/src/services/codex-rpc.ts b/server/src/services/codex-rpc.ts
+new file mode 100644
+index 0000000..7b9d15e
+--- /dev/null
++++ b/server/src/services/codex-rpc.ts
+@@ -0,0 +1,101 @@
++import { spawn } from 'node:child_process';
++import { createInterface } from 'node:readline';
++
++type Message = { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: unknown };
++type Request = { method: string; resolve: (value: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout };
++
++export class CodexRpc {
++  private readonly child;
++  private readonly pending = new Map<number, Request>();
++  private nextId = 0;
++  private stopped = false;
++  onEvent?: (method: string, params: unknown) => void;
++  onTool?: (params: unknown) => Promise<unknown>;
++  onStop?: () => void;
++
++  constructor(home: string, readonly cwd: string) {
++    this.child = spawn(process.env.DAMAIL_CODEX_BINARY || 'codex', [
++      'app-server', '--stdio',
++      '--disable', 'shell_tool', '--disable', 'unified_exec',
++      '--disable', 'plugins', '--disable', 'hooks', '--disable', 'multi_agent_v2',
++      '-c', 'web_search="disabled"', '-c', 'cli_auth_credentials_store="file"',
++      '-c', 'forced_login_method="chatgpt"', '-c', 'analytics.enabled=false',
++    ], {
++      cwd,
++      env: { HOME: home, CODEX_HOME: home, PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
++      stdio: ['pipe', 'pipe', 'ignore'],
++    });
++    this.child.once('error', () => this.stop());
++    this.child.once('exit', () => this.stop());
++    this.child.stdin.on('error', () => this.stop());
++    const lines = createInterface({ input: this.child.stdout });
++    lines.on('line', (line) => {
++      try {
++        this.receive(JSON.parse(line));
++      } catch {
++        this.stop();
++      }
++    });
++  }
++
++  private send(message: object) {
++    if (this.stopped) return;
++    this.child.stdin.write(JSON.stringify(message) + '\n');
++  }
++
++  private receive(message: Message) {
++    if (message.method && message.id !== undefined) {
++      const { id, method, params } = message;
++      if (method === 'item/tool/call' && this.onTool) {
++        void this.onTool(params).then(
++          (result) => this.send({ id, result }),
++          () => this.send({ id, error: { code: -32603, message: 'DaMail could not execute the tool.' } }),
++        );
++      } else {
++        this.send({ id, error: { code: -32601, message: 'DaMail does not allow this request.' } });
++      }
++    } else if (message.method) {
++      this.onEvent?.(message.method, message.params);
++    } else if (typeof message.id === 'number') {
++      const request = this.pending.get(message.id);
++      if (!request) return;
++      clearTimeout(request.timer);
++      this.pending.delete(message.id);
++      if (message.error) request.reject(new Error('Codex could not complete ' + request.method + '.'));
++      else request.resolve(message.result);
++    }
++  }
++
++  request(method: string, params: object = {}, timeout = 15_000): Promise<unknown> {
++    if (this.stopped) return Promise.reject(new Error('Codex App Server is unavailable.'));
++    const id = ++this.nextId;
++    return new Promise((resolve, reject) => {
++      const timer = setTimeout(() => {
++        this.pending.delete(id);
++        reject(new Error('Codex timed out during ' + method + '.'));
++      }, timeout);
++      this.pending.set(id, { method, resolve, reject, timer });
++      this.send({ id, method, params });
++    });
++  }
++
++  async initialize() {
++    await this.request('initialize', {
++      clientInfo: { name: 'damail', title: 'DaMail', version: '1.0.0' },
++      capabilities: { experimentalApi: true },
++    });
++    this.send({ method: 'initialized' });
++  }
++
++  stop() {
++    if (this.stopped) return;
++    this.stopped = true;
++    this.child.kill('SIGTERM');
++    for (const request of this.pending.values()) {
++      clearTimeout(request.timer);
++      request.reject(new Error('Codex App Server exited.'));
++    }
++    this.pending.clear();
++    this.onStop?.();
++  }
++}
+diff --git a/web/src/components/ChatGPTPlan.tsx b/web/src/components/ChatGPTPlan.tsx
+index b6f0950..ba6a71e 100644
+--- a/web/src/components/ChatGPTPlan.tsx
++++ b/web/src/components/ChatGPTPlan.tsx
+@@ -1,32 +1,73 @@
+ import { useQuery, useQueryClient } from '@tanstack/react-query';
+ import { Alert, App, Button, Card, Flex, Space, Tag, Typography } from 'antd';
+-import { useState } from 'react';
++import { useEffect, useState } from 'react';
+ import { useSearchParams } from 'react-router';
+ import { api } from '../api';
+ import { t } from '../i18n';
+
+ export const CHATGPT_USAGE = 'https://chatgpt.com/settings/usage';
+-type Status = { enabled: boolean; connected: boolean; email?: string };
++type Status = { enabled: boolean; connected: boolean; email?: string; device?: boolean; loginState?: string };
++type Device = { verificationUrl: string; userCode: string; expiresIn: number };
+
+ export function ChatGPTPlan() {
+   const { message } = App.useApp();
+   const qc = useQueryClient();
+   const [params, setParams] = useSearchParams();
+   const [busy, setBusy] = useState(false);
++  const [device, setDevice] = useState<Device | null>(null);
++  const [deviceNotice, setDeviceNotice] = useState<'connected' | 'failed' | null>(null);
+   const status = useQuery({
+     queryKey: ['chatgpt-plan'], queryFn: () => api<Status>('/api/admin/chatgpt-plan/status'),
++    refetchInterval: device ? 2500 : false,
+   });
+   const copy = t.aiSettings.chatgpt;
++  useEffect(() => {
++    if (!device) return;
++    const timer = window.setTimeout(() => {
++      setDevice(null);
++      setDeviceNotice('failed');
++    }, device.expiresIn * 1000);
++    return () => window.clearTimeout(timer);
++  }, [device]);
++  useEffect(() => {
++    if (!device || !status.data) return;
++    if (status.data.connected) {
++      setDevice(null);
++      setDeviceNotice('connected');
++      void qc.invalidateQueries({ queryKey: ['assistant-models'] });
++    } else if (status.data.loginState === 'failed' || !status.data.loginState) {
++      setDevice(null);
++      setDeviceNotice('failed');
++    }
++  }, [device, status.data, qc]);
+   if (!status.data?.enabled) return null;
+-  const result = params.get('chatgpt');
++  const result = deviceNotice || params.get('chatgpt');
+   const notice = result === 'connected' ? copy.connected : result === 'declined' ? copy.declined : result ? copy.failed : null;
+   const connect = async (different = false) => {
+     setBusy(true);
+     try {
+-      const { url } = await api<{ url: string }>('/api/admin/chatgpt-plan/start', { method: 'POST', body: { different } });
+-      window.location.assign(url);
++      const attempt = await api<{ url: string } | Device>('/api/admin/chatgpt-plan/start', { method: 'POST', body: { different } });
++      if ('url' in attempt) window.location.assign(attempt.url);
++      else {
++        setDeviceNotice(null);
++        qc.setQueryData<Status>(['chatgpt-plan'], (value) => value && { ...value, loginState: 'pending' });
++        setDevice(attempt);
++      }
+     } catch (err) {
+       message.error((err as Error).message);
++    } finally {
++      setBusy(false);
++    }
++  };
++  const cancel = async () => {
++    setBusy(true);
++    try {
++      await api('/api/admin/chatgpt-plan/pending', { method: 'DELETE' });
++      setDevice(null);
++      await qc.invalidateQueries({ queryKey: ['chatgpt-plan'] });
++    } catch (err) {
++      message.error((err as Error).message);
++    } finally {
+       setBusy(false);
+     }
+   };
+@@ -34,9 +75,10 @@ export function ChatGPTPlan() {
+     setBusy(true);
+     try {
+       const { revoked } = await api<{ revoked: boolean }>('/api/admin/chatgpt-plan/session', { method: 'DELETE' });
++      setDeviceNotice(null);
+       setParams((current) => { const next = new URLSearchParams(current); next.delete('chatgpt'); return next; }, { replace: true });
+       await Promise.all([qc.invalidateQueries({ queryKey: ['chatgpt-plan'] }), qc.invalidateQueries({ queryKey: ['assistant-models'] })]);
+-      if (!revoked) message.warning(copy.disconnectWarning);
++      if (!revoked && !status.data?.device) message.warning(copy.disconnectWarning);
+     } catch (err) {
+       message.error((err as Error).message);
+     } finally {
+@@ -49,11 +91,14 @@ export function ChatGPTPlan() {
+       <Flex vertical gap={12}>
+         {notice && (
+           <Alert type={result === 'connected' ? 'success' : 'warning'} title={notice} showIcon closable
+-            afterClose={() => setParams((current) => {
+-              const next = new URLSearchParams(current);
+-              next.delete('chatgpt');
+-              return next;
+-            }, { replace: true })} />
++            afterClose={() => {
++              setDeviceNotice(null);
++              setParams((current) => {
++                const next = new URLSearchParams(current);
++                next.delete('chatgpt');
++                return next;
++              }, { replace: true });
++            }} />
+         )}
+         <Typography.Text type="secondary">{copy.disclosure}</Typography.Text>
+         {status.data.connected ? (
+@@ -67,6 +112,15 @@ export function ChatGPTPlan() {
+               <Button loading={busy} onClick={() => void disconnect()}>{copy.disconnect}</Button>
+             </Space>
+           </Flex>
++        ) : device ? (
++          <Flex vertical gap={8} aria-live="polite">
++            <Typography.Text>{copy.deviceInstructions}</Typography.Text>
++            <Typography.Text code copyable>{device.userCode}</Typography.Text>
++            <Space wrap>
++              <Button type="primary" href={device.verificationUrl} target="_blank" rel="noopener noreferrer">{copy.verifyDevice}</Button>
++              <Button loading={busy} onClick={() => void cancel()}>{copy.cancelDevice}</Button>
++            </Space>
++          </Flex>
+         ) : (
+           <Space wrap>
+             <Button data-oai-siwc-button type="primary" loading={busy} onClick={() => void connect()}>{copy.connect}</Button>
+diff --git a/web/src/i18n/messages/aiSettings.ts b/web/src/i18n/messages/aiSettings.ts
+index 27a0e23..1e338ab 100644
+--- a/web/src/i18n/messages/aiSettings.ts
++++ b/web/src/i18n/messages/aiSettings.ts
+@@ -10,6 +10,9 @@ const zh = {
+     disclosure: '选择此套餐时，助手的请求和相关邮件内容将发送至 OpenAI。',
+     manage: '管理用量',
+     switchAccount: '切换账号',
++    deviceInstructions: '在 ChatGPT 页面输入这段一次性代码。请勿与他人分享。',
++    verifyDevice: '打开 ChatGPT 验证',
++    cancelDevice: '取消',
+     disconnect: '断开连接',
+     disconnectWarning: '已在本地断开连接。请在 ChatGPT 设置中确认撤销。',
+   },
+@@ -136,6 +139,9 @@ const en: typeof zh = {
+     disclosure: 'When this plan is selected, assistant requests and relevant email content are sent to OpenAI.',
+     manage: 'Manage usage',
+     switchAccount: 'Switch account',
++    deviceInstructions: 'Enter this one-time code on the ChatGPT page. Do not share it.',
++    verifyDevice: 'Open ChatGPT verification',
++    cancelDevice: 'Cancel',
+     disconnect: 'Disconnect',
+     disconnectWarning: 'Disconnected locally. Check ChatGPT settings to confirm revocation.',
+   },

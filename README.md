@@ -14,28 +14,28 @@ DaMail
 ## Deploy
 
 Use Microstacks v0.6.1-alpha or newer on a single-node Linux runtime or on
-an Apple Silicon Mac with Sandbox. Leave `127.0.0.1:80` free. The images
-support Linux AMD64 and ARM64.
+an Apple Silicon Mac with Sandbox. The images support Linux AMD64 and ARM64.
+Switch to the commands below after the Codex device login image is built and
+pinned. The previous image still uses the literal `127.0.0.1` deployment.
 
 ```sh
-stack deploy github.com/microstacks/damail 127.0.0.1
+stack deploy github.com/microstacks/damail
 ```
 
-From a local checkout, run `stack deploy --stack "$PWD" damail 127.0.0.1`.
+From a local checkout, run `stack deploy --stack "$PWD" damail`.
 
-Open <http://127.0.0.1> on the machine running the stack and create the local
-administrator. Pass `127.0.0.1` explicitly rather than letting Stack assign a
-hashed loopback IP. ChatGPT requires the literal `127.0.0.1` callback, and
-DaMail requires the browser's session cookie when the callback arrives. Do not
-use a `.local` alias, `localhost`, or a public bind. Keep ports 5432 and 7373
-private. PostgreSQL state, the database
+Open <http://damail.microstacks.local> on the machine running the stack and
+create the local administrator. Do not use a public bind. The existing Gmail
+and Outlook flows still use their original callback configurations. To use
+the direct loopback mail callbacks, deploy with `127.0.0.1` explicitly and
+open DaMail at that address. Keep ports 5432 and 7373 private. PostgreSQL state, the database
 credential, and DaMail's files and encryption key use three separate volumes;
 back them up together.
 
 To verify the local route:
 
 ```sh
-curl -fsS http://127.0.0.1/healthz
+curl -fsS http://damail.microstacks.local/healthz
 ```
 
 ## Sign in with StackHub
@@ -46,12 +46,13 @@ using a public WorkOS Staging client. It is separate from
 
 ## Connect ChatGPT
 
-Open **Models → ChatGPT plan → Continue with ChatGPT**. In the browser,
-authorize eligible use of your ChatGPT plan, then return to DaMail. The
-assistant lists the models available to the connected account. DaMail does
-not download a local model, request an API key, or require a broker or client
-secret for this flow. See the official
-[Sign in with ChatGPT guide](https://developers.openai.com/siwc/token-sharing-open-source).
+At `damail.microstacks.local`, open **Models → ChatGPT plan → Continue with
+ChatGPT**. Open the ChatGPT device page, enter the code shown by DaMail, and
+return to DaMail after approving access. If prompted, enable device-code
+authorization under your [ChatGPT security settings](https://chatgpt.com/#settings/Security)
+or ask your workspace administrator. The assistant lists the models available
+to your account. Codex App Server manages the connection without an API key,
+broker, or redirect back to DaMail.
 
 DaMail sends assistant prompts and any relevant mail context to OpenAI only
 when you use the ChatGPT plan channel. The local mailbox credentials are
@@ -140,12 +141,14 @@ brokered Gmail OAuth options and the ChatGPT plan provider for the assistant.
 ```sh
 PATCH="$PWD/damail.patch"
 WORKOS_PATCH="$PWD/workos-device.patch"
+CODEX_PATCH="$PWD/codex-device.patch"
 git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
 git -C /tmp/damail-upstream apply "$WORKOS_PATCH"
+git -C /tmp/damail-upstream apply "$CODEX_PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
-  -t microstacks/damail:cb7f52c-workos-device-v1 /tmp/damail-upstream
+  -t microstacks/damail:cb7f52c-codex-device-v1 /tmp/damail-upstream
 ```
 
 The mocked provider test exercises the Gmail default and override, plus the
@@ -153,7 +156,8 @@ ChatGPT callback and an assistant tool round trip, without reaching either
 provider or connecting to a mailbox:
 
 ```sh
-bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-workos-device-v1
+bash tests/chatgpt-plan.smoke.sh microstacks/damail:cb7f52c-codex-device-v1
+sh tests/codex-device.smoke.sh microstacks/damail:cb7f52c-codex-device-v1
 ```
 
 To exercise broker mode, build the patched DaMail source as a test image and

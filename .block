@@ -36,6 +36,10 @@
       "value": "http://127.0.0.1"
     },
     {
+      "key": "DAMAIL_BROWSER_ORIGIN",
+      "value": "http://damail.microstacks.local"
+    },
+    {
       "key": "UPDATE_CHECK",
       "value": "false"
     },
