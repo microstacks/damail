@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "ab9f995bab6c4b18076b1d6a0daf599b",
+  "hash": "c9dddc61ce8f40f310a4ac4d0703c5b4",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:951701d1dc90faaae5d46162cebf921f88febc23c94d5ed20ef5fb21cf0f9207"
+    "name": "microstacks/damail@sha256:d8c4b1b1b5841fc3898e30c9558b4bee7527deb9b36e10bb572f99c31e8496b5"
   },
   "command": [
     "node"
@@ -33,7 +33,7 @@
     },
     {
       "key": "PUBLIC_URL",
-      "value": "http://127.0.0.1"
+      "value": "http://damail.microstacks.local"
     },
     {
       "key": "DAMAIL_BROWSER_ORIGIN",
