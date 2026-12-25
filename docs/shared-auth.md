@@ -1,4 +1,4 @@
-# Shared Auth and Google preview
+# DaMail HTTPS stack
 
 DaMail uses the same Auth and Google Authorization components as Inbox. The
 HTTPS Caddy gateway exposes `/login`, `/logout`, and `/google`. HTTP on port
@@ -19,7 +19,7 @@ between DaMail and Gmail over IMAP and SMTP.
    There is no DaMail client or callback to register in WorkOS for this flow.
    The old device client is only for the standalone deployment.
 2. Push the pinned Auth and Google Authorization source revisions before
-   pushing DaMail's `shared-auth` branch. DaMail CI builds all three images
+   pushing DaMail's `main` or `shared-auth` branch. DaMail CI builds all three images
    for AMD64 and ARM64 and pins their digests after checking the live backend.
 
 ## Local smoke test
@@ -37,11 +37,11 @@ installer's `microstacks-local-tls` volume, mounted read-only. Open
 (no device code). There is no separate DaMail CA to trust.
 Use **Mail accounts → Add account → OAuth2 → Google** and verify a mailbox
 syncs and reconnects after access-token expiry. Sign out to verify the old
-DaMail session is rejected and the browser returns to hosted sign-in.
+DaMail session is rejected and the browser returns to DaMail's login page.
 
 DaMail is single-owner. On a fresh database the first verified StackHub
 identity becomes the owner. For an existing password-only database, link
 the owner's StackHub identity in the existing device-sign-in deployment
-before switching. The preview never links an existing owner by email alone.
+before switching. The default stack never links an existing owner by email alone.
 It retains the DaMail data, Postgres, credential, and Caddy data volumes.
 Do not delete any volumes when switching.

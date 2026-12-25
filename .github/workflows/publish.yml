@@ -2,7 +2,7 @@ name: Publish DaMail image
 
 on:
   push:
-    branches: [workos-pipes, shared-auth]
+    branches: [main, workos-pipes, shared-auth]
     paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, 'credentials/**']
   workflow_dispatch:
     inputs:
@@ -105,7 +105,7 @@ jobs:
           printf 'Published `%s` for AMD64 and ARM64.\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
 
   pin:
-    if: github.ref_name != 'shared-auth' && (github.event_name == 'push' || inputs.pin_stack)
+    if: github.ref_name == 'workos-pipes' && (github.event_name == 'push' || inputs.pin_stack)
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -148,7 +148,7 @@ jobs:
             "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
   shared-auth-image:
-    if: github.repository == 'microstacks/damail' && github.ref_name == 'shared-auth'
+    if: github.repository == 'microstacks/damail' && (github.ref_name == 'main' || github.ref_name == 'shared-auth')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -188,7 +188,7 @@ jobs:
           printf 'pin=%s@sha256:%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
 
   shared-google:
-    if: github.repository == 'microstacks/damail' && github.ref_name == 'shared-auth'
+    if: github.repository == 'microstacks/damail' && (github.ref_name == 'main' || github.ref_name == 'shared-auth')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -222,7 +222,7 @@ jobs:
           printf 'pin=%s@sha256:%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
 
   pin-shared:
-    if: github.ref_name == 'shared-auth' && (github.event_name == 'push' || inputs.pin_stack)
+    if: (github.ref_name == 'main' || github.ref_name == 'shared-auth') && (github.event_name == 'push' || inputs.pin_stack)
     needs: [publish, shared-auth-image, shared-google]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -254,7 +254,7 @@ jobs:
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'Pin the DaMail shared-auth preview images'
+            git commit -m 'Pin the DaMail HTTPS stack images'
             git push origin "HEAD:$GITHUB_REF"
           fi
           printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" damail.microstacks.local`\n' \

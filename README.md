@@ -15,34 +15,34 @@ DaMail
 
 Use Microstacks v0.6.1-alpha or newer on a single-node Linux runtime or on
 an Apple Silicon Mac with Sandbox. The images support Linux AMD64 and ARM64.
-Switch to the commands below after the Codex device login image is built and
-pinned. The previous image still uses the literal `127.0.0.1` deployment.
+The default HTTPS stack requires the local TLS certificate and
+`microstacks-local-tls` volume provisioned by the Microstacks installer.
 
 ```sh
-stack deploy github.com/microstacks/damail
+stack deploy github.com/microstacks/damail damail.microstacks.local
 ```
 
 From a local checkout, run `stack deploy --stack "$PWD" damail`.
 
-Open <http://damail.microstacks.local> on the machine running the stack and
-create the local administrator. Do not use a public bind. The existing Gmail
-and Outlook flows still use their original callback configurations. To use
-the direct loopback mail callbacks, deploy with `127.0.0.1` explicitly and
-open DaMail at that address. Keep ports 5432 and 7373 private. PostgreSQL state, the database
-credential, and DaMail's files and encryption key use three separate volumes;
-back them up together.
+Open <https://damail.microstacks.local> on the machine running the stack
+and select **Sign in with StackHub** on the DaMail login page. HTTP is
+redirected to HTTPS. Do not use a public bind. Keep ports 5432 and 7373
+private. PostgreSQL state, credentials, and DaMail's files use three separate
+volumes. Keep them when redeploying and back them up together.
 
 To verify the local route:
 
 ```sh
-curl -fsS http://damail.microstacks.local/healthz
+curl -fsS https://damail.microstacks.local/healthz
 ```
 
 ## Sign in with StackHub
 
-The pinned image includes [StackHub device sign-in](docs/workos-device.md)
-using a public WorkOS Staging client. It is separate from
-**Connect Gmail**, Outlook, and the ChatGPT plan.
+The [HTTPS gateway](docs/shared-auth.md) protects DaMail with browser-based
+StackHub sign-in. It is separate from **Connect Gmail**, Outlook, and the
+ChatGPT plan. If an existing password-only deployment has not linked its
+owner's StackHub identity, link it in the device-sign-in deployment before
+switching to the default HTTPS stack.
 
 ## Connect ChatGPT
 
@@ -65,13 +65,11 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
 For a StackHub deployment, [Gmail through WorkOS Pipes](docs/workos-pipes-gmail.md)
 keeps Google's client secret out of DaMail. It is separate from StackHub sign-in.
 
-The Stack supplies a default Google Desktop client ID. Go to **Settings →
-Mail accounts → Add account → OAuth2**, choose Google, and approve access in
-the browser. Google consent, test-user restrictions, and verification still
-apply. No client secret is included. If Google requires one for your client,
-enter it in **Settings → OAuth apps → Google**.
+Go to **Settings → Mail accounts → Add account → OAuth2**, choose Google,
+and approve access in the browser. Google consent, test-user restrictions,
+and verification still apply. No Google client secret is included.
 
-### Use a different Google client
+### Use a different Google client on the standalone HTTP branch
 
 1. In [Google Auth Platform](https://console.cloud.google.com/auth/overview),
    configure **Branding** and **Audience**. If using external **Testing**, add
@@ -91,7 +89,7 @@ enter it in **Settings → OAuth apps → Google**.
 Google's consent, test-user restrictions and applicable verification still
 apply. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
 
-### Use the StackHub broker
+### Use the standalone StackHub broker
 
 On a broker-enabled DaMail build, set the root block environment variable
 `DAMAIL_GOOGLE_BROKER_URL=https://auth.stackhub.cloud` (or your own HTTPS
@@ -137,9 +135,10 @@ configure Telegram, Teams or WhatsApp.
 
 ## Build
 
-The [shared Auth and Google preview](docs/shared-auth.md) runs DaMail on
-`https://damail.microstacks.local` with browser-based StackHub sign-in.
-The existing HTTP and device sign-in deployments remain available.
+The default build uses [shared Auth and Google Authorization](docs/shared-auth.md).
+The HTTP and device sign-in deployments remain available on `workos-pipes`.
+GitHub Actions publishes and pins the default images when changes land on
+`main`.
 
 The image uses [DaMail](https://github.com/gopkg-dev/damail), MIT licensed,
 at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch adds direct and
@@ -149,11 +148,15 @@ brokered Gmail OAuth options and the ChatGPT plan provider for the assistant.
 PATCH="$PWD/damail.patch"
 WORKOS_PATCH="$PWD/workos-device.patch"
 CODEX_PATCH="$PWD/codex-device.patch"
+PIPES_PATCH="$PWD/workos-pipes.patch"
+SHARED_AUTH_PATCH="$PWD/shared-auth.patch"
 git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
 git -C /tmp/damail-upstream apply "$WORKOS_PATCH"
 git -C /tmp/damail-upstream apply "$CODEX_PATCH"
+git -C /tmp/damail-upstream apply "$PIPES_PATCH"
+git -C /tmp/damail-upstream apply "$SHARED_AUTH_PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
   -t microstacks/damail:cb7f52c-codex-device-v1 /tmp/damail-upstream
 ```
