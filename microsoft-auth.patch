@@ -1,0 +1,541 @@
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+index 3518efc..2487bba 100644
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -2,9 +2,11 @@ import { randomBytes } from 'node:crypto';
+ import { Hono, type Context } from 'hono';
+ import { readSession, requireSession, sessionBinding, type AppEnv } from '../auth/index.js';
+ import { audit } from '../lib/audit.js';
+-import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, takeBrokerHandoff, type OAuthProvider } from '../services/oauth.js';
++import { OAUTH_PROVIDERS, beginBrokerLogin, beginMicrosoftLogin, completeOAuth, finishBrokerLogin, finishMicrosoftLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, takeBrokerHandoff, takeMicrosoftHandoff, type OAuthProvider } from '../services/oauth.js';
+ import { GoogleBrokerError, googleBrokerOrigin, googlePipesTarget } from '../services/google-broker.js';
+-import { stackhubGatewayEnabled } from './stackhub.js';
++import { MicrosoftBrokerError, microsoftBrokerOrigin } from '../services/microsoft-broker.js';
++import { config } from '../config.js';
++import { readMicrosoftProof, stackhubGatewayEnabled } from './stackhub.js';
+ import { syncEngine } from '../sync/engine.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -30,6 +32,55 @@ export const oauthAdminRoutes = new Hono<AppEnv>()
+ 
+ /** 浏览器跳转的授权入口和回调（GET 导航，靠会话 cookie 和 state 绑定同一个用户） */
+ export const oauthRoutes = new Hono<AppEnv>()
++  .post('/microsoft/start', requireSession(), async (c) => {
++    c.header('Cache-Control', 'no-store');
++    if (!microsoftBrokerOrigin) return c.json({});
++    if (c.req.header('origin') !== config.publicUrl) return c.json({ error: 'Forbidden' }, 403);
++    const session = sessionBinding(c);
++    if (!session) return c.json({ error: 'Sign in before connecting Outlook.' }, 401);
++    try {
++      const userId = c.var.auth.userId;
++      const proof = await readMicrosoftProof(c, userId);
++      const accountId = Number(c.req.query('account')) || undefined;
++      return c.json({ launch: await beginMicrosoftLogin(userId, session, proof, accountId) });
++    } catch (err) {
++      if (err instanceof MicrosoftBrokerError) return c.json({ error: err.message }, err.code === 'workos_sign_in_required' ? 401 : 503);
++      throw err;
++    }
++  })
++  .get('/microsoft/authorize', requireSession(), (c) => {
++    if (!microsoftBrokerOrigin) return c.notFound();
++    c.header('Cache-Control', 'no-store');
++    const launch = c.req.query('launch') ?? '';
++    try {
++      const { authorization, handoff } = takeMicrosoftHandoff(launch, c.var.auth.userId, sessionBinding(c));
++      const nonce = randomBytes(16).toString('base64url');
++      c.header('Referrer-Policy', 'origin');
++      c.header('Content-Security-Policy', `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-${nonce}'`);
++      return c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connecting Outlook</title>
++        <form method="post" action="${authorization}">
++          <input type="hidden" name="handoff" value="${handoff}">
++          <noscript><button type="submit">Continue to Microsoft</button></noscript>
++        </form><script nonce="${nonce}">document.forms[0].submit()</script></html>`);
++    } catch (err) {
++      return c.redirect(back('microsoft', { oauth_error: (err as Error).message }), 303);
++    }
++  })
++  .get('/microsoft/complete', requireSession(), async (c) => {
++    if (!microsoftBrokerOrigin) return c.notFound();
++    c.header('Cache-Control', 'no-store');
++    const id = c.req.query('microsoft_attempt') ?? '';
++    try {
++      const userId = c.var.auth.userId;
++      const account = await finishMicrosoftLogin(id, userId, sessionBinding(c), async (linked) => {
++        audit(`user:${userId}`, 'account.oauth', { accountId: linked.id, detail: { provider: 'microsoft' } });
++        if (linked.enabled) await syncEngine.restartAccount(linked.id);
++      });
++      return c.redirect(back('microsoft', { oauth: 'ok', email: account.email }), 303);
++    } catch (err) {
++      return c.redirect(back('microsoft', { oauth_error: (err as Error).message }), 303);
++    }
++  })
+   .post('/google/start', requireSession(), async (c) => {
+     c.header('Cache-Control', 'no-store');
+     if (!googlePipesTarget) return c.json({});
+@@ -48,6 +99,9 @@ export const oauthRoutes = new Hono<AppEnv>()
+     if (!p) return c.notFound();
+     const accountId = Number(c.req.query('account')) || undefined;
+     try {
++      if (p === 'microsoft' && microsoftBrokerOrigin) {
++        return c.redirect(back(p, { oauth_error: 'Start Outlook authorization from DaMail’s Mail accounts page.' }), 303);
++      }
+       if (p === 'google' && googleBrokerOrigin) {
+         c.header('Cache-Control', 'no-store');
+         c.header('Referrer-Policy', 'no-referrer');
+diff --git a/server/src/api/stackhub.ts b/server/src/api/stackhub.ts
+index c8624da..099bd94 100644
+--- a/server/src/api/stackhub.ts
++++ b/server/src/api/stackhub.ts
+@@ -4,6 +4,7 @@ import { clearSession, issueSession, readSession, revokeSessions, type AppEnv }
+ import { rememberWorkosMailProof } from '../auth/workos-mail-proof.js';
+ import { config } from '../config.js';
+ import { audit } from '../lib/audit.js';
++import { microsoftBrokerOrigin } from '../services/microsoft-broker.js';
+ import { acceptGatewayOwner, readOwner } from './workos-device.js';
+ 
+ export const stackhubGatewayEnabled = process.env.DAMAIL_STACKHUB_AUTH === '1';
+@@ -24,11 +25,11 @@ const identity = z.object({
+ const gatewayCookies = (c: Context) => (c.req.header('cookie') ?? '').split(';').map(value => value.trim())
+   .filter(value => /^__Host-stackhub_(?:session|attempt|signed_out)=[A-Za-z0-9_-]{43}$/.test(value)).join('; ');
+ 
+-async function proxyBrowser(c: Context, endpoint: '/login' | '/google', search = new URL(c.req.url).search) {
++async function proxyBrowser(c: Context, endpoint: '/login' | '/google' | '/microsoft', search = new URL(c.req.url).search) {
+   const login = endpoint === '/login';
+   if (search.length > 8192) return c.body(null, 400);
+   const headers = login ? { Cookie: gatewayCookies(c) } : undefined;
+-  const target = login ? authOrigin : 'http://127.0.0.1:18190';
++  const target = login ? authOrigin : endpoint === '/microsoft' ? 'http://127.0.0.1:18192' : 'http://127.0.0.1:18190';
+   let upstream: Response;
+   try {
+     upstream = await fetch(target + endpoint + search, {
+@@ -59,12 +60,13 @@ export const stackhubBrowserRoutes = new Hono<AppEnv>()
+     return next();
+   })
+   .get('/_stack/auth/start', (c) => proxyBrowser(c, '/login', ''))
+-  .get('/google', (c) => proxyBrowser(c, '/google'));
++  .get('/google', (c) => proxyBrowser(c, '/google'))
++  .get('/microsoft', (c) => microsoftBrokerOrigin ? proxyBrowser(c, '/microsoft') : c.notFound());
+ 
+-async function sharedSession(c: Context, proof = false) {
++async function sharedSession(c: Context, proof: boolean | 'microsoft' = false) {
+   const cookie = gatewayCookies(c);
+   if (!cookie.includes('__Host-stackhub_session=')) return null;
+-  const response = await fetch(authOrigin + '/session' + (proof ? '?proof=1' : ''), {
++  const response = await fetch(authOrigin + '/session' + (proof === 'microsoft' ? '?proof=microsoft' : proof ? '?proof=1' : ''), {
+     headers: { Cookie: cookie, Authorization: 'Bearer ' + routerKey },
+     redirect: 'error', signal: AbortSignal.timeout(5000),
+   });
+@@ -75,6 +77,14 @@ async function sharedSession(c: Context, proof = false) {
+   return verified;
+ }
+ 
++export async function readMicrosoftProof(c: Context, userId: number) {
++  if (!stackhubGatewayEnabled) return undefined;
++  const verified = await sharedSession(c, 'microsoft');
++  const owner = await readOwner();
++  return verified && owner?.issuer === verified.issuer && owner.subject === verified.subject &&
++    owner.userId === userId ? verified.proof : undefined;
++}
++
+ export const stackhubRoutes = new Hono<AppEnv>()
+   .use('*', async (c, next) => {
+     if (!stackhubGatewayEnabled) return c.notFound();
+diff --git a/server/src/services/microsoft-broker.ts b/server/src/services/microsoft-broker.ts
+new file mode 100644
+index 0000000..10d5f35
+--- /dev/null
++++ b/server/src/services/microsoft-broker.ts
+@@ -0,0 +1,104 @@
++import { createHash, createHmac, randomBytes } from 'node:crypto';
++import { z } from 'zod';
++import { config } from '../config.js';
++
++const requiredScopes = ['Mail.ReadWrite', 'Mail.Send', 'User.Read'];
++const opaque = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
++const handle = z.string().regex(/^pipes_[A-Za-z0-9_-]{43}$/);
++const local = process.env.DAMAIL_MICROSOFT_COMPONENT_ORIGIN;
++const hosted = process.env.DAMAIL_MICROSOFT_PIPES_ORIGIN;
++if (local || hosted) {
++  const url = new URL(hosted || '');
++  if (local !== 'http://127.0.0.1:18192' || hosted !== url.origin || url.protocol !== 'https:' ||
++      process.env.DAMAIL_STACKHUB_AUTH !== '1') {
++    throw new Error('DaMail Microsoft Pipes requires the private loopback mount, HTTPS StackHub origin, and gateway sign-in.');
++  }
++}
++export const microsoftBrokerOrigin = hosted && `${hosted}/api/microsoft/damail`;
++const clientId = 'microstacks-microsoft-damail';
++
++export class MicrosoftBrokerError extends Error {
++  constructor(readonly code = 'temporarily_unavailable') {
++    super(code === 'workos_sign_in_required'
++      ? 'Sign out of DaMail and sign in with StackHub again before connecting Outlook.'
++      : code === 'invalid_grant'
++        ? 'Microsoft authorization has expired; reconnect Outlook.'
++        : 'The Microsoft connection service is temporarily unavailable.');
++  }
++}
++
++function parse<T>(schema: z.ZodType<T>, value: unknown): T {
++  const result = schema.safeParse(value);
++  if (!result.success) throw new MicrosoftBrokerError();
++  return result.data;
++}
++
++async function request(path: string, init: RequestInit = {}): Promise<unknown> {
++  if (!local || !microsoftBrokerOrigin) throw new MicrosoftBrokerError();
++  const owner = createHmac('sha256', config.masterKey).update(`damail/microsoft-broker/v1/${microsoftBrokerOrigin}`).digest('base64url');
++  try {
++    const response = await fetch(local + '/microsoft' + path, {
++      ...init, headers: { ...init.headers, Authorization: `Bearer ${owner}` },
++      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000),
++    });
++    const body = await response.json();
++    if (!response.ok) throw new MicrosoftBrokerError(
++      ['invalid_grant', 'workos_sign_in_required'].includes(body?.error) ? body.error : undefined,
++    );
++    return body;
++  } catch (err) {
++    throw err instanceof MicrosoftBrokerError ? err : new MicrosoftBrokerError();
++  }
++}
++
++export async function startMicrosoftBroker(proof?: string) {
++  if (!proof || !/^stack_microsoft_[A-Za-z0-9_-]{43}$/.test(proof)) {
++    throw new MicrosoftBrokerError('workos_sign_in_required');
++  }
++  const verifier = randomBytes(32).toString('base64url');
++  const body = await request('/attempts', {
++    method: 'POST', headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({
++      proof, challenge: createHash('sha256').update(verifier).digest('base64url'),
++      scopes: [...requiredScopes, 'offline_access'], browser_handoff: true,
++    }),
++  });
++  const attempt = parse(z.object({ id: opaque, authorization: z.url(), handoff: opaque }), body);
++  if (attempt.authorization !== `${microsoftBrokerOrigin}/handoff/${attempt.id}`) throw new MicrosoftBrokerError();
++  return { ...attempt, verifier };
++}
++
++export async function microsoftBrokerStatus(id: string) {
++  const result = await request(`/attempts/${parse(opaque, id)}`);
++  return parse(z.object({ status: z.enum(['pending', 'ready', 'denied']) }), result).status;
++}
++
++export async function microsoftBrokerToken(params: Record<string, string>, target = microsoftBrokerOrigin) {
++  if (!target || target !== microsoftBrokerOrigin) throw new MicrosoftBrokerError();
++  if (params.grant_type === 'refresh_token' && !handle.safeParse(params.refresh_token).success) {
++    throw new MicrosoftBrokerError('invalid_grant');
++  }
++  const body = await request('/token', {
++    method: 'POST', body: new URLSearchParams({ ...params, client_id: clientId }),
++  });
++  const token = parse(z.object({
++    access_token: z.string().min(1).max(8192), expires_in: z.number().int().positive(),
++    refresh_token: handle.optional(), scope: z.string().min(1),
++  }), body);
++  const scopes = new Set(token.scope.toLowerCase().split(/\s+/).map(scope => scope.replace(/^https:\/\/graph\.microsoft\.com\//, '')));
++  if (!requiredScopes.every(scope => scopes.has(scope.toLowerCase()))) throw new MicrosoftBrokerError('invalid_grant');
++  return token;
++}
++
++export async function microsoftBrokerMailbox(accessToken: string) {
++  const response = await fetch('https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName', {
++    headers: { Authorization: `Bearer ${accessToken}` }, redirect: 'error', signal: AbortSignal.timeout(10000),
++  });
++  if (!response.ok) throw new MicrosoftBrokerError();
++  const profile = parse(z.object({
++    mail: z.string().nullish(), userPrincipalName: z.string().nullish(), displayName: z.string().nullish(),
++  }), await response.json());
++  const email = [profile.mail, profile.userPrincipalName].find(value => z.email().max(254).safeParse(value).success);
++  if (!email) throw new MicrosoftBrokerError();
++  return { email: email.toLowerCase(), name: profile.displayName ?? null };
++}
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+index 790ccaf..3b4feae 100644
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -8,6 +8,7 @@ import { accounts, settings, type Account } from '../db/schema.js';
+ import { decryptSecret, encryptSecret } from '../lib/crypto.js';
+ import { ActionError } from './actions.js';
+ import { GoogleBrokerError, googleBrokerMailbox, googleBrokerOrigin, googleBrokerStatus, googleBrokerToken, startGoogleBroker } from './google-broker.js';
++import { MicrosoftBrokerError, microsoftBrokerMailbox, microsoftBrokerOrigin, microsoftBrokerStatus, microsoftBrokerToken, startMicrosoftBroker } from './microsoft-broker.js';
+ import { fetchVia, proxyUrlById } from './proxy.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -120,9 +121,10 @@ const maskSecret = (v: string) => (v.length > 12 ? `${v.slice(0, 4)}${'*'.repeat
+ 
+ export async function getOAuthConfig(p: OAuthProvider) {
+   const c = await loadConfig(p);
++  const broker = p === 'google' ? googleBrokerOrigin : microsoftBrokerOrigin;
+   return {
+     clientId: c?.clientId ?? '',
+-    brokerOrigin: p === 'google' && googleBrokerOrigin ? new URL(googleBrokerOrigin).origin : undefined,
++    brokerOrigin: broker ? new URL(broker).origin : undefined,
+     tenant: c?.tenant || 'common',
+     hasSecret: Boolean(c?.clientSecretEnc),
+     secretHint: c?.clientSecretEnc ? maskSecret(decryptSecret(c.clientSecretEnc)) : null,
+@@ -154,6 +156,46 @@ type PendingAuth = { provider: OAuthProvider; userId: number; verifier: string;
+ const pending = new Map<string, PendingAuth>();
+ type BrokerLogin = PendingAuth & { authorization: string; handoff?: string; session: string | null; result?: Promise<Account> };
+ const brokerLogins = new Map<string, BrokerLogin>();
++const microsoftLogins = new Map<string, BrokerLogin>();
++
++export async function beginMicrosoftLogin(userId: number, session: string, proof: string | undefined, accountId?: number) {
++  const now = Date.now();
++  for (const [id, entry] of microsoftLogins) if (entry.expires <= now) microsoftLogins.delete(id);
++  if (microsoftLogins.size >= 32) throw new ActionError('Too many pending Outlook connections', 429);
++  const { id, verifier, authorization, handoff } = await startMicrosoftBroker(proof);
++  microsoftLogins.set(id, { provider: 'microsoft', userId, accountId, verifier, authorization, handoff, session, expires: now + 5 * 60_000 });
++  return id;
++}
++
++function microsoftLogin(id: string, userId: number, session: string | null) {
++  const attempt = microsoftLogins.get(id);
++  if (!attempt || !session || attempt.session !== session || attempt.userId !== userId || attempt.expires <= Date.now()) {
++    throw new ActionError('Outlook authorization expired; start again', 404);
++  }
++  return attempt;
++}
++
++export function takeMicrosoftHandoff(id: string, userId: number, session: string | null) {
++  const attempt = microsoftLogin(id, userId, session);
++  const handoff = attempt.handoff;
++  if (!handoff) throw new ActionError('Start a new Outlook connection from Mail accounts', 409);
++  delete attempt.handoff;
++  return { authorization: attempt.authorization, handoff };
++}
++
++export function finishMicrosoftLogin(id: string, userId: number, session: string | null, onLinked: (account: Account) => Promise<void>) {
++  const attempt = microsoftLogin(id, userId, session);
++  if (attempt.handoff) throw new ActionError('Start Outlook authorization from Mail accounts', 409);
++  attempt.result ??= (async () => {
++    if (await microsoftBrokerStatus(id) !== 'ready') throw new ActionError('Microsoft authorization was not completed');
++    const tokens = await microsoftBrokerToken({ grant_type: 'authorization_code', code: id, code_verifier: attempt.verifier });
++    const mailbox = await microsoftBrokerMailbox(tokens.access_token);
++    const account = await saveMailbox('microsoft', attempt, tokens, mailbox, microsoftBrokerOrigin);
++    await onLinked(account);
++    return account;
++  })();
++  return attempt.result;
++}
+ 
+ export async function beginBrokerLogin(userId: number, session: string | null, accountId?: number) {
+   const now = Date.now();
+@@ -353,6 +395,9 @@ async function saveMailbox(p: OAuthProvider, pend: PendingAuth, t: TokenResponse
+ 
+   const existing = pend.accountId ? reauth : await db.query.accounts.findFirst({ where: eq(accounts.email, who.email) });
+   if (existing) {
++    if (p === 'microsoft' && brokerOrigin && existing.provider === 'gmail') {
++      throw new ActionError('This email address is already connected to Gmail.');
++    }
+     if (pend.accountId && existing.email.toLowerCase() !== who.email)
+       throw new Error(
+         L(
+@@ -423,7 +468,9 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+   let t: TokenResponse;
+   try {
+     const params = { grant_type: 'refresh_token', refresh_token: stored.refreshToken };
+-    if (stored.brokerOrigin) {
++    if (stored.brokerOrigin && p === 'microsoft') {
++      t = await microsoftBrokerToken(params, stored.brokerOrigin);
++    } else if (stored.brokerOrigin) {
+       if (p !== 'google') throw new GoogleBrokerError('invalid_grant');
+       t = await googleBrokerToken(params, stored.brokerOrigin);
+     } else {
+@@ -432,7 +479,7 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+   } catch (err) {
+     if (err instanceof ActionError) throw err;
+     const label = SPECS[p].label;
+-    if ((err instanceof OAuthTokenError || err instanceof GoogleBrokerError) && err.code && REAUTH_ERRORS.has(err.code)) {
++    if ((err instanceof OAuthTokenError || err instanceof GoogleBrokerError || err instanceof MicrosoftBrokerError) && err.code && REAUTH_ERRORS.has(err.code)) {
+       throw new OAuthRefreshError(
+         L(
+           `${label}授权已失效，请在邮箱管理里重新授权：${err.message}`,
+@@ -453,7 +500,7 @@ async function refreshAccessToken(accountId: number): Promise<string> {
+       );
+     }
+     const reason = refreshFailureReason(err);
+-    if (err instanceof GoogleBrokerError && stored.accessToken && stored.expiresAt > Date.now() &&
++    if ((err instanceof GoogleBrokerError || err instanceof MicrosoftBrokerError) && stored.accessToken && stored.expiresAt > Date.now() &&
+       (tokenVersion.get(account.id) ?? 0) === ver) return stored.accessToken;
+     throw new OAuthRefreshError(
+       L(
+diff --git a/server/test/microsoft-gateway.test.ts b/server/test/microsoft-gateway.test.ts
+new file mode 100644
+index 0000000..8c02f29
+--- /dev/null
++++ b/server/test/microsoft-gateway.test.ts
+@@ -0,0 +1,150 @@
++import assert from 'node:assert/strict';
++import { createHash, randomBytes } from 'node:crypto';
++import { mkdtemp, readFile, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import pg from 'pg';
++
++test('the Microsoft mount finishes Outlook consent, stores a Graph account and refreshes privately', async t => {
++  const base = 'https://damail.microstacks.local';
++  const stackhub = 'https://stackhub.example.test';
++  const issuer = 'https://stackhub-test.authkit.app';
++  const gateway = '__Host-stackhub_session=' + 's'.repeat(43);
++  const routerKey = 'r'.repeat(43);
++  const proof = 'stack_microsoft_' + 'p'.repeat(43);
++  const attempt = 'a'.repeat(43);
++  const handoff = 'h'.repeat(43);
++  const refresh = 'pipes_' + 'f'.repeat(43);
++  const scope = 'Mail.ReadWrite Mail.Send User.Read offline_access';
++  const dbUrl = new URL(process.env.TEST_DATABASE_URL || 'postgres://damail:damail@127.0.0.1:55434/damail_test');
++  assert.match(dbUrl.pathname, /test/i);
++  const admin = new pg.Client({ connectionString: dbUrl.href });
++  await admin.connect();
++  const schema = 'microsoft_' + randomBytes(8).toString('hex');
++  const dataDir = await mkdtemp(join(tmpdir(), 'damail-microsoft-test-'));
++  let closePool: (() => Promise<void>) | undefined;
++  t.after(async () => {
++    await closePool?.();
++    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
++    await admin.end();
++    await rm(dataDir, { recursive: true, force: true });
++  });
++  const accountsSQL = (await readFile(new URL('../drizzle/0001_init.sql', import.meta.url), 'utf8')).split('--> statement-breakpoint')[0];
++  await admin.query(`
++    CREATE SCHEMA ${schema};
++    SET search_path=${schema};
++    ${accountsSQL}
++    ALTER TABLE accounts ADD COLUMN display_name TEXT, ADD COLUMN protocol TEXT DEFAULT 'imap' NOT NULL,
++      ADD COLUMN proxy_id INTEGER, ADD COLUMN poll_interval_sec INTEGER, ADD COLUMN signature_html TEXT,
++      ADD COLUMN aliases JSONB DEFAULT '[]' NOT NULL;
++    CREATE TABLE users (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, username TEXT NOT NULL UNIQUE,
++      password_hash TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en', mail_layout TEXT NOT NULL DEFAULT 'thread',
++      session_epoch INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
++    CREATE TABLE settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
++    CREATE TABLE audit_logs (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
++      account_id INTEGER, target TEXT, detail JSONB, source TEXT, ip TEXT, user_agent TEXT,
++      status INTEGER, duration_ms INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
++  `);
++  dbUrl.searchParams.set('options', `-c search_path=${schema}`);
++  Object.assign(process.env, {
++    DATABASE_URL: dbUrl.href, DATA_DIR: dataDir, MASTER_KEY: randomBytes(32).toString('hex'), SYNC_ENABLED: 'false',
++    PUBLIC_URL: base, COOKIE_SECURE: 'true', DAMAIL_STACKHUB_AUTH: '1', DAMAIL_STACKHUB_ROUTER_KEY: routerKey,
++    DAMAIL_WORKOS_ISSUER: issuer, DAMAIL_MICROSOFT_PIPES_ORIGIN: stackhub,
++    DAMAIL_MICROSOFT_COMPONENT_ORIGIN: 'http://127.0.0.1:18192',
++  });
++  let refreshes = 0;
++  let redeemed = 0;
++  let challenge = '';
++  let owner = '';
++  let sessionSubject = 'user_owner';
++  let status = 'pending';
++  t.mock.method(globalThis, 'fetch', async (address: string | URL, init: RequestInit) => {
++    const url = new URL(address);
++    const headers = new Headers(init.headers);
++    if (url.href === 'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName') {
++      assert.equal(headers.get('authorization'), 'Bearer graph-first');
++      return Response.json({ mail: 'Office@Example.test', userPrincipalName: 'account@example.test', displayName: 'Office' });
++    }
++    if (url.origin === 'http://127.0.0.1:18191') {
++      assert.equal(headers.get('authorization'), `Bearer ${routerKey}`);
++      assert.equal(headers.get('cookie'), gateway);
++      return Response.json({ issuer, subject: sessionSubject, email: 'owner@example.test',
++        ...(url.search === '?proof=microsoft' && { proof }) });
++    }
++    assert.equal(url.origin, 'http://127.0.0.1:18192');
++    assert.equal(headers.get('cookie'), null);
++    if (url.pathname === '/microsoft') {
++      assert.equal(url.searchParams.get('launch'), attempt);
++      return new Response(null, { status: 303, headers: { Location: `/api/oauth/microsoft/authorize?launch=${attempt}` } });
++    }
++    const authorization = headers.get('authorization')!;
++    assert.match(authorization, /^Bearer [A-Za-z0-9_-]{43}$/);
++    owner ||= authorization;
++    assert.equal(authorization, owner, 'installation credential is stable');
++    if (url.pathname === '/microsoft/attempts') {
++      const body = JSON.parse(String(init.body));
++      assert.equal(body.proof, proof);
++      assert.deepEqual(body.scopes, ['Mail.ReadWrite', 'Mail.Send', 'User.Read', 'offline_access']);
++      challenge = body.challenge;
++      return Response.json({ id: attempt, authorization: `${stackhub}/api/microsoft/damail/handoff/${attempt}`, handoff });
++    }
++    if (url.pathname === `/microsoft/attempts/${attempt}`) return Response.json({ status });
++    assert.equal(url.pathname, '/microsoft/token');
++    const form = new URLSearchParams(init.body as URLSearchParams);
++    assert.equal(form.get('client_id'), 'microstacks-microsoft-damail');
++    assert.equal(form.has('client_secret'), false);
++    if (form.get('grant_type') === 'authorization_code') {
++      assert.equal(form.get('code'), attempt);
++      assert.equal(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'), challenge);
++      redeemed++;
++      return Response.json({ access_token: 'graph-first', refresh_token: refresh, expires_in: 1, scope });
++    }
++    assert.equal(form.get('grant_type'), 'refresh_token');
++    assert.equal(form.get('refresh_token'), refresh);
++    refreshes++;
++    return Response.json({ access_token: 'graph-renewed', expires_in: 3600, scope });
++  });
++  const { createApp } = await import('../src/app.js');
++  const { accountCredentials } = await import('../src/services/oauth.js');
++  const { db, pool } = await import('../src/db/index.js');
++  const { decryptSecret } = await import('../src/lib/crypto.js');
++  closePool = () => pool.end();
++  const app = createApp();
++  const request = (path: string, cookie: string, init?: RequestInit) => app.request(base + path, {
++    ...init, headers: { cookie, ...init?.headers },
++  });
++  const bridge = await request('/api/stack/bridge', gateway);
++  assert.equal(bridge.headers.get('location'), '/');
++  const session = gateway + '; ' + bridge.headers.getSetCookie()[0]!.split(';')[0]!;
++  const begin = (origin = base) => request('/api/oauth/microsoft/start', session, {
++    method: 'POST', headers: { origin, 'x-damail': '1' },
++  });
++  assert.equal((await begin('https://outside.example.test')).status, 403);
++  sessionSubject = 'user_other';
++  assert.equal((await begin()).status, 401);
++  sessionSubject = 'user_owner';
++  assert.deepEqual(await (await begin()).json(), { launch: attempt });
++  const mounted = await request(`/microsoft?launch=${attempt}`, session);
++  const authorize = mounted.headers.get('location')!;
++  const handoffPage = await request(authorize, session);
++  assert.match(await handoffPage.text(), new RegExp(`name="handoff" value="${handoff}"`));
++  assert.equal(handoffPage.headers.get('referrer-policy'), 'origin');
++  assert.doesNotMatch(authorize, new RegExp(handoff));
++  const replay = await request(authorize, session);
++  assert.match(replay.headers.get('location')!, /oauth_error/);
++  status = 'ready';
++  const callback = `/api/oauth/microsoft/complete?microsoft_attempt=${attempt}`;
++  assert.equal((await request(callback, gateway)).status, 401);
++  const completed = await request(callback, session);
++  assert.match(completed.headers.get('location')!, /provider=microsoft&oauth=ok&email=office%40example\.test/);
++  assert.equal((await request(callback, session)).headers.get('location'), completed.headers.get('location'));
++  assert.equal(redeemed, 1);
++  const account = await db.query.accounts.findFirst();
++  assert.equal(account!.protocol, 'graph');
++  assert.equal(account!.provider, 'outlook');
++  assert.equal(account!.email, 'office@example.test');
++  assert.equal(JSON.parse(decryptSecret(account!.secretEnc)).refreshToken, refresh);
++  assert.deepEqual(await accountCredentials(account!), { accessToken: 'graph-renewed' });
++  assert.equal(refreshes, 1);
++});
+diff --git a/web/src/pages/settings/OAuth.tsx b/web/src/pages/settings/OAuth.tsx
+index 63f305c..8e0e3af 100644
+--- a/web/src/pages/settings/OAuth.tsx
++++ b/web/src/pages/settings/OAuth.tsx
+@@ -92,16 +92,13 @@ export function useOAuthConfig(provider: OAuthProvider, enabled = true) {
+ /** 在新标签页打开服务商登录页，原页面不动；accountId 表示给已有账户重新授权 */
+ export async function startOAuth(provider: OAuthProvider, accountId?: number) {
+   const start = `/api/oauth/${provider}/start${accountId ? `?account=${accountId}` : ''}`;
+-  if (provider !== 'google') {
+-    window.open(start, '_blank', 'noopener');
+-    return;
+-  }
+   const popup = window.open('', '_blank');
+   if (!popup) return;
+   popup.opener = null;
+   try {
+     const { launch } = await api<{ launch?: string }>(start, { method: 'POST' });
+-    popup.location.replace(launch ? `/api/oauth/google/start?${new URLSearchParams({ launch })}` : start);
++    const entry = provider === 'microsoft' ? '/microsoft' : '/api/oauth/google/start';
++    popup.location.replace(launch ? `${entry}?${new URLSearchParams({ launch })}` : start);
+   } catch (error) {
+     const params = new URLSearchParams({ provider, oauth_error: error instanceof Error ? error.message : t.common.requestFailed(503) });
+     popup.location.replace(`/oauth/result?${params}`);

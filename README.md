@@ -106,6 +106,11 @@ available; live mail for broker-linked accounts can pause when tokens expire.
 
 ## Connect Outlook
 
+The default HTTPS deployment uses [Microsoft through WorkOS Pipes](docs/workos-microsoft-pipes.md).
+Choose **Microsoft** under **Mail accounts → Add account → OAuth2**. No
+client ID or secret needs to be entered in DaMail. The standalone Outlook
+OAuth setup below is for deployments without the Microsoft mount.
+
 1. In [Microsoft Entra](https://entra.microsoft.com/), open **App registrations
    → New registration**. For DaMail's default `common` sign-in endpoint, choose
    **Accounts in any organizational directory and personal Microsoft accounts**.
@@ -150,6 +155,7 @@ WORKOS_PATCH="$PWD/workos-device.patch"
 CODEX_PATCH="$PWD/codex-device.patch"
 PIPES_PATCH="$PWD/workos-pipes.patch"
 SHARED_AUTH_PATCH="$PWD/shared-auth.patch"
+MICROSOFT_AUTH_PATCH="$PWD/microsoft-auth.patch"
 git clone https://github.com/gopkg-dev/damail.git /tmp/damail-upstream
 git -C /tmp/damail-upstream checkout --detach cb7f52ccac44c764f9f204dae8f5799203f9e4c9
 git -C /tmp/damail-upstream apply "$PATCH"
@@ -157,6 +163,7 @@ git -C /tmp/damail-upstream apply "$WORKOS_PATCH"
 git -C /tmp/damail-upstream apply "$CODEX_PATCH"
 git -C /tmp/damail-upstream apply "$PIPES_PATCH"
 git -C /tmp/damail-upstream apply "$SHARED_AUTH_PATCH"
+git -C /tmp/damail-upstream apply "$MICROSOFT_AUTH_PATCH"
 docker buildx build --platform linux/amd64,linux/arm64 --push \
   -t microstacks/damail:cb7f52c-codex-device-v1 /tmp/damail-upstream
 ```

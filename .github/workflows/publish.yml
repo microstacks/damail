@@ -3,7 +3,7 @@ name: Publish DaMail image
 on:
   push:
     branches: [main, workos-pipes, shared-auth]
-    paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, 'credentials/**']
+    paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, 'credentials/**', 'microsoft/**']
   workflow_dispatch:
     inputs:
       pin_stack:
@@ -25,7 +25,7 @@ concurrency:
 env:
   IMAGE: microstacks/damail
   UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
-  AUTH_REV: 204e71f960b688db84cbdbdf86e0ab140eb904d0
+  AUTH_REV: dbe37309f5b50e649f5d38d87b1cadc96b0802f3
   GOOGLE_REV: 7ae3d24ea15102d83b6e13ec75b870da29b66926
 
 jobs:
@@ -62,6 +62,7 @@ jobs:
             git -C "$source" apply "$PWD/$patch"
           done
           git -C "$source" apply "$PWD/shared-auth.patch"
+          git -C "$source" apply "$PWD/microsoft-auth.patch"
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
@@ -243,14 +244,16 @@ jobs:
             jq -e '.ok == true and .provider == "workos-pipes" and .https_handoff == true'
           curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/workos/local/health" |
             jq -e '.ok == true and .damail == true'
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/microsoft/damail/health" |
+            jq -e '.ok == true and .provider == "workos-pipes" and .https_handoff == true'
           docker buildx imagetools inspect --raw "$AUTH_IMAGE" |
             jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           python3 prepare_shared_auth.py --image "$PINNED_IMAGE" --auth-image "$AUTH_IMAGE" --google-image "$GOOGLE_IMAGE" \
             --pipes-origin "$origin" --output "$RUNNER_TEMP/damail"
-          for path in .block .stack stack-auth google-auth; do
+          for path in .block .stack stack-auth google-auth microsoft; do
             cp -R "$RUNNER_TEMP/damail/$path" .
           done
-          git add -- .block .stack stack-auth google-auth
+          git add -- .block .stack stack-auth google-auth microsoft
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

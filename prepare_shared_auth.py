@@ -67,10 +67,13 @@ def main():
     with_env(root, PUBLIC_URL=PUBLIC, COOKIE_SECURE="true", DAMAIL_BROWSER_ORIGIN=PUBLIC,
              DAMAIL_STACKHUB_AUTH="1", DAMAIL_STACKHUB_ROUTER_KEY=key,
              DAMAIL_WORKOS_PIPES_ORIGIN=options.pipes_origin,
-             DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190")
+             DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190",
+             DAMAIL_MICROSOFT_PIPES_ORIGIN=options.pipes_origin,
+             DAMAIL_MICROSOFT_COMPONENT_ORIGIN="http://127.0.0.1:18192")
     for item in root["env"]:
         if item["key"] == "com.microstacks.require.endpoint":
-            item["value"] = ",".join(dict.fromkeys(item["value"].split(",") + ["127.0.0.1:18190", "127.0.0.1:18191"]))
+            item["value"] = ",".join(dict.fromkeys(item["value"].split(",") +
+                                                 ["127.0.0.1:18190", "127.0.0.1:18191", "127.0.0.1:18192"]))
     write(out / ".block", root)
 
     auth = dependency("/stack-auth", options.auth_image, 8788, 18191, ["node"], ["/app/main.mjs"])
@@ -88,6 +91,10 @@ def main():
                         ["/usr/local/bin/google-authorization"], [], mode="relative")
     with_env(google, GOOGLE_AUTHORIZATION_STACKHUB_HOST=broker.hostname, GOOGLE_AUTHORIZATION_PRODUCT="damail")
     write(out / "google-auth" / ".block", google)
+
+    microsoft = load(ROOT / "microsoft" / ".block")
+    with_env(microsoft, MICROSOFT_AUTHORIZATION_STACKHUB_HOST=broker.hostname)
+    write(out / "microsoft" / ".block", microsoft)
 
     router = load(ROOT / ".stack")
     caddy = base64.b64encode((ROOT / "shared-auth.Caddyfile").read_bytes()).decode("ascii")

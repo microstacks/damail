@@ -37,6 +37,9 @@ https://damail.microstacks.local {
 		handle /google/* {
 			respond 404
 		}
+		handle /microsoft/* {
+			respond 404
+		}
 		handle /healthz {
 			reverse_proxy 127.0.0.1:80
 		}
@@ -47,6 +50,9 @@ https://damail.microstacks.local {
 			uri /api/stack/check
 		}
 		handle /google {
+			reverse_proxy 127.0.0.1:80
+		}
+		handle /microsoft {
 			reverse_proxy 127.0.0.1:80
 		}
 		handle {

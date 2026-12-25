@@ -27,6 +27,8 @@ fixture='
 		respond /api/auth/status SESSION_STATUS
 		redir /google /api/oauth/google/start?via=stack 303
 		respond /google/token PRIVATE_ONLY
+		redir /microsoft /api/oauth/microsoft/authorize 303
+		respond /microsoft/token PRIVATE_ONLY
 		respond / DAMAIL
 	}
 }
@@ -67,6 +69,10 @@ $fixture" caddy:2 -ec '
 	check GET /google "" "Location: /login"
 	check GET /google owner=valid "Location: /api/oauth/google/start?via=stack"
 	check POST /google/token owner=valid "HTTP/1.1 404 Not Found"
+	check GET /microsoft "" "Location: /login"
+	check GET /microsoft owner=valid "Location: /api/oauth/microsoft/authorize"
+	check POST /microsoft/token owner=valid "HTTP/1.1 404 Not Found"
+	check GET /microsoft/attempts owner=valid "HTTP/1.1 404 Not Found"
 	check GET /api/stack/check owner=valid "HTTP/1.1 404 Not Found"
 ')
 trap 'docker rm -f "$cid" >/dev/null' EXIT

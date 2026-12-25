@@ -38,16 +38,26 @@ class SharedAuth(unittest.TestCase):
                  "target": "/run/microstacks/tls", "readOnly": True},
             ])
             self.assertEqual(router["volumes"], load(ROOT / ".stack")["volumes"])
+            caddy_env = {value["key"]: value["value"] for value in router["env"]}
+            generated = base64.b64decode(caddy_env["DAMAIL_CADDYFILE"])
+            self.assertEqual(generated, (ROOT / "shared-auth.Caddyfile").read_bytes())
             self.assertNotIn("DAMAIL_WORKOS_CLIENT_ID", {value["key"] for value in load(stack / ".block")["env"]})
             self.assertEqual(load(stack / "stack-auth/.block")["endpoints"][0]["virtual"], 18191)
             google = load(stack / "google-auth/.block")
             self.assertEqual(google["endpoints"][0]["virtual"], 18190)
             self.assertIn({"key": "GOOGLE_AUTHORIZATION_PRODUCT", "value": "damail"}, google["env"])
+            microsoft = load(stack / "microsoft/.block")
+            self.assertEqual(microsoft["type"], "service")
+            self.assertEqual(microsoft["endpoints"][0]["virtual"], 18192)
+            microsoft_env = {value["key"]: value["value"] for value in microsoft["env"]}
+            self.assertEqual(microsoft_env["MICROSOFT_AUTHORIZATION_APP"], "damail")
+            self.assertEqual(microsoft_env["MICROSOFT_AUTHORIZATION_START_PATH"], "/api/oauth/microsoft/authorize")
+            app_env = {value["key"]: value["value"] for value in load(stack / ".block")["env"]}
+            self.assertIn("127.0.0.1:18192", app_env["com.microstacks.require.endpoint"].split(","))
 
-    def test_pinned_gateway_matches_caddy_source(self):
+    def test_pinned_gateway_uses_installer_tls(self):
         env = {item["key"]: item["value"] for item in load(ROOT / ".stack")["env"]}
         caddy = base64.b64decode(env["DAMAIL_CADDYFILE"])
-        self.assertEqual(caddy, (ROOT / "shared-auth.Caddyfile").read_bytes())
         self.assertIn(b"\ttls /run/microstacks/tls/local/wildcard.crt /run/microstacks/tls/local/wildcard.key\n", caddy)
 
     def test_credential_upgrade_keeps_postgres_password_and_stabilizes_router_key(self):
