@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "type": "service",
+  "name": "stack-auth",
+  "path": "/stack-auth",
+  "rank": 2,
+  "mode": "absolute",
+  "command": [
+    "node"
+  ],
+  "args": [
+    "/app/main.mjs"
+  ],
+  "env": [
+    {
+      "key": "com.microstacks.block.bind",
+      "value": "true"
+    },
+    {
+      "key": "STACK_AUTH_PUBLIC_ORIGIN",
+      "value": "https://damail.microstacks.local"
+    },
+    {
+      "key": "STACK_AUTH_APP_NAME",
+      "value": "DaMail"
+    },
+    {
+      "key": "STACK_AUTH_WORKOS_ISSUER",
+      "value": "https://panoramic-conch-67-staging.authkit.app"
+    },
+    {
+      "key": "STACK_AUTH_BROKER_ORIGIN",
+      "value": "https://stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "STACK_AUTH_ROUTER_KEY",
+      "value": "secret://127.0.0.1:7373/stackhub-router-key"
+    }
+  ],
+  "health": {
+    "disabled": true
+  },
+  "endpoints": [
+    {
+      "port": 8788,
+      "virtual": 18191,
+      "protocol": "tcp"
+    }
+  ],
+  "image": {
+    "name": "microstacks/stackhub-auth@sha256:9e223aaad4c4a7ccd123a25429a0f24b58e60336aa6586cf1228b8ec6f813fde"
+  },
+  "hash": "fdd080079eb9dfb1f0a2863062646d32"
+}

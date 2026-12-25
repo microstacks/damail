@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "06ef8feb0017f5cba57ee9e8fb6d6ff4",
+  "hash": "7efbba9165610f5e84615851e39ced29",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:7eb104a3a65947a7ee1c2eab32863e8c50447c4491fed86ce66439dc12b37597"
+    "name": "microstacks/damail@sha256:54c78bf8526efee798760bf3a5a2ce236a30ea47121938e53a4f425fa4c0d391"
   },
   "command": [
     "node"
@@ -21,7 +21,7 @@
     },
     {
       "key": "com.microstacks.require.endpoint",
-      "value": "127.0.0.1:5432"
+      "value": "127.0.0.1:5432,127.0.0.1:18190,127.0.0.1:18191"
     },
     {
       "key": "DATABASE_URL",
@@ -30,14 +30,6 @@
     {
       "key": "HOST",
       "value": "${BIND_ADDRESS}"
-    },
-    {
-      "key": "PUBLIC_URL",
-      "value": "http://damail.microstacks.local"
-    },
-    {
-      "key": "DAMAIL_BROWSER_ORIGIN",
-      "value": "http://damail.microstacks.local"
     },
     {
       "key": "UPDATE_CHECK",
@@ -56,12 +48,32 @@
       "value": "https://panoramic-conch-67-staging.authkit.app"
     },
     {
-      "key": "DAMAIL_WORKOS_CLIENT_ID",
-      "value": "client_01MAKE01PPJ50F528CWS0FXXSA"
+      "key": "PUBLIC_URL",
+      "value": "https://damail.microstacks.local"
+    },
+    {
+      "key": "COOKIE_SECURE",
+      "value": "true"
+    },
+    {
+      "key": "DAMAIL_BROWSER_ORIGIN",
+      "value": "https://damail.microstacks.local"
+    },
+    {
+      "key": "DAMAIL_STACKHUB_AUTH",
+      "value": "1"
+    },
+    {
+      "key": "DAMAIL_STACKHUB_ROUTER_KEY",
+      "value": "secret://127.0.0.1:7373/stackhub-router-key"
     },
     {
       "key": "DAMAIL_WORKOS_PIPES_ORIGIN",
       "value": "https://stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "DAMAIL_GMAIL_COMPONENT_ORIGIN",
+      "value": "http://127.0.0.1:18190"
     }
   ],
   "endpoints": [

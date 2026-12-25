@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "type": "service",
+  "name": "google-auth",
+  "path": "/google-auth",
+  "rank": 2,
+  "mode": "relative",
+  "command": [
+    "/usr/local/bin/google-authorization"
+  ],
+  "args": [],
+  "env": [
+    {
+      "key": "com.microstacks.block.bind",
+      "value": "true"
+    },
+    {
+      "key": "GOOGLE_AUTHORIZATION_STACKHUB_HOST",
+      "value": "stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "GOOGLE_AUTHORIZATION_PRODUCT",
+      "value": "damail"
+    }
+  ],
+  "health": {
+    "disabled": true
+  },
+  "endpoints": [
+    {
+      "port": 8787,
+      "virtual": 18190,
+      "protocol": "tcp"
+    }
+  ],
+  "image": {
+    "name": "microstacks/google-authorization@sha256:65724672c04bc2f05f30b6463215616abac390b71f0b182f76e64dd3750ed46d"
+  },
+  "hash": "1ccc2b0f576bb5b896ae280189887fdd"
+}
