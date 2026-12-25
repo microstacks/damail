@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-gateway=$(sed 's@https://damail.microstacks.local {@:28880 {@; /tls internal/d; s/127\.0\.0\.1:80/127.0.0.1:28881/g' shared-auth.Caddyfile)
+gateway=$(sed 's@http://damail.microstacks.local {@http://damail.microstacks.local:28879 {@; s@https://damail.microstacks.local {@:28880 {@; /^[[:space:]]*tls /d; s/127\.0\.0\.1:80/127.0.0.1:28881/g' shared-auth.Caddyfile)
 fixture='
 :28881 {
 	route {
@@ -16,15 +16,19 @@ fixture='
 		header /api/stack/logout X-Fixture-Logout revoked
 		redir /api/stack/logout / 303
 		respond /api/stack/bridge SESSION_BRIDGE
+		@login_callback {
+			path /login
+			query ticket=*
+		}
+		respond @login_callback "SHARED_AUTH_CALLBACK{http.request.uri.query}"
+		respond /login DAMAIL_LOGIN
+		respond /_stack/auth/start SHARED_AUTH
+		respond /assets/login.js LOGIN_ASSET
+		respond /api/auth/status SESSION_STATUS
+		redir /google /api/oauth/google/start?via=stack 303
+		respond /google/token PRIVATE_ONLY
 		respond / DAMAIL
 	}
-}
-:18191 {
-	respond /login SHARED_AUTH
-}
-:18190 {
-	redir /google /api/oauth/google/start?via=stack 303
-	respond /google/token PRIVATE_ONLY
 }
 '
 cid=$(docker create --entrypoint /bin/sh -e "CONFIG=$gateway
@@ -34,20 +38,27 @@ $fixture" caddy:2 -ec '
 	pid=$!
 	trap "kill $pid 2>/dev/null || true" EXIT
 	for i in 1 2 3 4 5; do
-		if nc -z -w 1 127.0.0.1 28880; then break; fi
+		if nc -z -w 1 127.0.0.1 28879 && nc -z -w 1 127.0.0.1 28880; then break; fi
 		sleep 1
 	done
 	check() {
 		response=$({
 			printf "%s %s HTTP/1.1\r\nHost: damail.microstacks.local\r\nCookie: %s\r\nConnection: close\r\n\r\n" "$1" "$2" "$3"
 			sleep 0.2
-		} | nc -w 4 127.0.0.1 28880 | tr -d "\r")
+		} | nc -w 4 127.0.0.1 "${5:-28880}" | tr -d "\r")
 		printf "%s %s: " "$1" "$2"
 		printf "%s\n" "$response" | grep -m 1 -Fx "$4" ||
 			{ printf "%s\n" "$response"; cat /tmp/caddy.log; exit 1; }
 	}
+	check POST /logout "" "HTTP/1.1 308 Permanent Redirect" 28879
+	check GET "/login?next=%2Fmail" "" "Location: https://damail.microstacks.local/login?next=%2Fmail" 28879
 	check GET / "" "Location: /login"
-	check GET /login "" SHARED_AUTH
+	check GET /login "" DAMAIL_LOGIN
+	check GET /_stack/auth/start "" SHARED_AUTH
+	check GET /assets/login.js "" LOGIN_ASSET
+	check GET /api/auth/status "" "Location: /login"
+	check POST /api/auth/login "" "Location: /login"
+	check GET "/login?ticket=fixture&state=fixture" "" "SHARED_AUTH_CALLBACKticket=fixture&state=fixture"
 	check GET /api/stack/bridge "" SESSION_BRIDGE
 	check GET / owner=valid DAMAIL
 	check POST /logout owner=valid "Location: /"

@@ -25,7 +25,7 @@ concurrency:
 env:
   IMAGE: microstacks/damail
   UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
-  AUTH_IMAGE: microstacks/stackhub-auth@sha256:9e223aaad4c4a7ccd123a25429a0f24b58e60336aa6586cf1228b8ec6f813fde
+  AUTH_REV: 204e71f960b688db84cbdbdf86e0ab140eb904d0
   GOOGLE_REV: 7ae3d24ea15102d83b6e13ec75b870da29b66926
 
 jobs:
@@ -147,6 +147,46 @@ jobs:
           printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" damail.microstacks.local`\n' \
             "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
+  shared-auth-image:
+    if: github.repository == 'microstacks/damail' && github.ref_name == 'shared-auth'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      image: ${{ steps.image.outputs.pin }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: Stackhub-cloud/auth
+          ref: ${{ env.AUTH_REV }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Test and bundle the shared Auth component
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run check:block
+          node prepare.mjs --bundle
+      - name: Publish and verify the Auth component
+        id: image
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "${DOCKERHUB_TOKEN:?}" |
+            docker login --username "${DOCKERHUB_USERNAME:?}" --password-stdin
+          docker buildx create --driver docker-container --use
+          image=microstacks/stackhub-auth
+          tag="$image:damail-$AUTH_REV-$GITHUB_RUN_ID"
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.revision=$AUTH_REV" --tag "$tag" .
+          docker buildx imagetools inspect --raw "$tag" > "$RUNNER_TEMP/auth.json"
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' \
+            "$RUNNER_TEMP/auth.json"
+          digest=$(sha256sum "$RUNNER_TEMP/auth.json" | cut -d ' ' -f 1)
+          printf 'pin=%s@sha256:%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+
   shared-google:
     if: github.repository == 'microstacks/damail' && github.ref_name == 'shared-auth'
     runs-on: ubuntu-24.04
@@ -183,7 +223,7 @@ jobs:
 
   pin-shared:
     if: github.ref_name == 'shared-auth' && (github.event_name == 'push' || inputs.pin_stack)
-    needs: [publish, shared-google]
+    needs: [publish, shared-auth-image, shared-google]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -193,6 +233,7 @@ jobs:
       - name: Verify staging and pin all three images
         env:
           PINNED_IMAGE: ${{ needs.publish.outputs.image }}
+          AUTH_IMAGE: ${{ needs.shared-auth-image.outputs.image }}
           GOOGLE_IMAGE: ${{ needs.shared-google.outputs.image }}
           PIPES_ORIGIN: ${{ vars.DAMAIL_WORKOS_PIPES_ORIGIN || 'https://stackhub-oauth.onrender.com' }}
         run: |

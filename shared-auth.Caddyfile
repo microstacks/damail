@@ -3,12 +3,22 @@
 	auto_https disable_redirects
 }
 
+http://damail.microstacks.local {
+	bind {$BIND_ADDRESS:0.0.0.0}
+	redir https://damail.microstacks.local{uri} 308
+}
+
 https://damail.microstacks.local {
-	tls internal
+	bind {$BIND_ADDRESS:0.0.0.0}
+	tls /run/microstacks/tls/local/wildcard.crt /run/microstacks/tls/local/wildcard.key
 	@assets path /assets/* /favicon.ico
+	@sign_in {
+		method GET HEAD
+		path /login /_stack/auth/start
+	}
 	route {
-		handle /login {
-			reverse_proxy 127.0.0.1:18191
+		handle @sign_in {
+			reverse_proxy 127.0.0.1:80
 		}
 		handle /logout {
 			route {
@@ -37,7 +47,7 @@ https://damail.microstacks.local {
 			uri /api/stack/check
 		}
 		handle /google {
-			reverse_proxy 127.0.0.1:18190
+			reverse_proxy 127.0.0.1:80
 		}
 		handle {
 			reverse_proxy 127.0.0.1:80

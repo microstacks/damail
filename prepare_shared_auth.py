@@ -92,8 +92,11 @@ def main():
     router = load(ROOT / ".stack")
     caddy = base64.b64encode((ROOT / "shared-auth.Caddyfile").read_bytes()).decode("ascii")
     router["args"] = ["-ec", r"""printf '%s' "\$DAMAIL_CADDYFILE" | base64 -d | exec caddy run --config /dev/stdin --adapter caddyfile"""]
-    router["endpoints"] = [{"port": 443, "protocol": "tcp"}]
-    router["volumes"] = [{"type": "volume", "source": "damail-tls", "target": "/data"}]
+    router["endpoints"] = [{"port": port, "protocol": "tcp"} for port in (80, 443)]
+    router["volumes"] = [
+        {"type": "volume", "source": "damail-tls", "target": "/data"},
+        {"type": "volume", "source": "microstacks-local-tls", "target": "/run/microstacks/tls", "readOnly": True},
+    ]
     with_env(router, DAMAIL_CADDYFILE=caddy)
     write(out / ".stack", router)
 

@@ -1,5 +1,5 @@
 diff --git a/server/src/api/auth.ts b/server/src/api/auth.ts
-index 86e73f2..73c13eb 100644
+index 86e73f2..9a67d5d 100644
 --- a/server/src/api/auth.ts
 +++ b/server/src/api/auth.ts
 @@ -8,6 +8,7 @@ import { audit, requestIp } from '../lib/audit.js';
@@ -10,7 +10,11 @@ index 86e73f2..73c13eb 100644
  
  const credentials = z.object({
    username: z.string().trim().min(1).max(64),
-@@ -106,9 +107,11 @@ export const authRoutes = new Hono<AppEnv>()
+@@ -103,12 +104,15 @@ export const authRoutes = new Hono<AppEnv>()
+     return true;
+   }))
+   .get('/status', async (c) => {
++    c.header('Cache-Control', 'no-store');
      const [{ count }] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
      const uid = await readSession(c);
      const user = uid ? await db.query.users.findFirst({ where: eq(users.id, uid) }) : null;
@@ -23,7 +27,7 @@ index 86e73f2..73c13eb 100644
      const body = credentials.safeParse(await c.req.json().catch(() => ({})));
      if (!body.success) return c.json({ error: body.error.issues[0]?.message }, 400);
      // 已经初始化过就直接拒绝，不白算哈希；哈希比较慢，放在锁外面算
-@@ -132,6 +135,7 @@ export const authRoutes = new Hono<AppEnv>()
+@@ -132,6 +136,7 @@ export const authRoutes = new Hono<AppEnv>()
      return c.json(publicUser(created));
    })
    .post('/login', async (c) => {
@@ -31,7 +35,7 @@ index 86e73f2..73c13eb 100644
      const body = loginCredentials.safeParse(await c.req.json().catch(() => ({})));
      const attempted = body.success ? body.data.username.slice(0, 100) : undefined;
      const user = body.success ? await db.query.users.findFirst({ where: eq(users.username, body.data.username) }) : null;
-@@ -195,6 +199,7 @@ export const authRoutes = new Hono<AppEnv>()
+@@ -195,6 +200,7 @@ export const authRoutes = new Hono<AppEnv>()
      return c.json(publicUser(updated));
    })
    .post('/logout', async (c) => {
@@ -63,10 +67,10 @@ index 49c2a94..3518efc 100644
            const nonce = randomBytes(16).toString('base64url');
 diff --git a/server/src/api/stackhub.ts b/server/src/api/stackhub.ts
 new file mode 100644
-index 0000000..b42c53d
+index 0000000..c8624da
 --- /dev/null
 +++ b/server/src/api/stackhub.ts
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,133 @@
 +import { Hono, type Context } from 'hono';
 +import { z } from 'zod';
 +import { clearSession, issueSession, readSession, revokeSessions, type AppEnv } from '../auth/index.js';
@@ -92,6 +96,43 @@ index 0000000..b42c53d
 +});
 +const gatewayCookies = (c: Context) => (c.req.header('cookie') ?? '').split(';').map(value => value.trim())
 +  .filter(value => /^__Host-stackhub_(?:session|attempt|signed_out)=[A-Za-z0-9_-]{43}$/.test(value)).join('; ');
++
++async function proxyBrowser(c: Context, endpoint: '/login' | '/google', search = new URL(c.req.url).search) {
++  const login = endpoint === '/login';
++  if (search.length > 8192) return c.body(null, 400);
++  const headers = login ? { Cookie: gatewayCookies(c) } : undefined;
++  const target = login ? authOrigin : 'http://127.0.0.1:18190';
++  let upstream: Response;
++  try {
++    upstream = await fetch(target + endpoint + search, {
++      headers, redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(12000),
++    });
++  } catch {
++    return c.text('The local authorization service is unavailable.', 502);
++  }
++  const response = new Headers({ 'Cache-Control': 'no-store' });
++  for (const name of ['Content-Type', 'Content-Security-Policy', 'Referrer-Policy', 'X-Content-Type-Options']) {
++    const value = upstream.headers.get(name);
++    if (value) response.set(name, value);
++  }
++  const location = upstream.headers.get('Location');
++  if (location) {
++    if (!/^\/(?!\/)[^\\\x00-\x20]*$/.test(location)) return c.body(null, 502);
++    response.set('Location', location);
++  }
++  if (login) for (const cookie of upstream.headers.getSetCookie()) response.append('Set-Cookie', cookie);
++  return new Response(upstream.body, { status: upstream.status, headers: response });
++}
++
++export const stackhubBrowserRoutes = new Hono<AppEnv>()
++  .get('/login', (c, next) => {
++    const { searchParams } = new URL(c.req.url);
++    if (['ticket', 'state', 'error'].some((key) => searchParams.has(key))) return proxyBrowser(c, '/login');
++    c.header('Cache-Control', 'no-store');
++    return next();
++  })
++  .get('/_stack/auth/start', (c) => proxyBrowser(c, '/login', ''))
++  .get('/google', (c) => proxyBrowser(c, '/google'));
 +
 +async function sharedSession(c: Context, proof = false) {
 +  const cookie = gatewayCookies(c);
@@ -130,6 +171,8 @@ index 0000000..b42c53d
 +    const owner = await acceptGatewayOwner(verified);
 +    if (!owner) {
 +      c.header('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
++      // The same-origin logout form must send a non-null Origin in Chrome.
++      c.header('Referrer-Policy', 'same-origin');
 +      return c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 +        <title>DaMail access</title><h1>This account is not linked to DaMail</h1>
 +        <p>Use the StackHub account linked by the DaMail owner.</p>
@@ -197,22 +240,23 @@ index 784ba81..2ca313c 100644
    const nonce = getCookie(c, cookie.name);
    return nonce && /^[A-Za-z0-9_-]{43}$/.test(nonce) ? sha256(nonce) : null;
 diff --git a/server/src/app.ts b/server/src/app.ts
-index 880744e..7b3b2ae 100644
+index 880744e..1b60b0a 100644
 --- a/server/src/app.ts
 +++ b/server/src/app.ts
 @@ -8,6 +8,7 @@ import { secureHeaders } from 'hono/secure-headers';
  import { ZodError } from 'zod';
  import { adminRoutes } from './api/admin.js';
  import { authRoutes } from './api/auth.js';
-+import { stackhubRoutes } from './api/stackhub.js';
++import { stackhubBrowserRoutes, stackhubGatewayEnabled, stackhubRoutes } from './api/stackhub.js';
  import { automationAdminRoutes, channelListRoutes, rulesRoutes } from './api/automation.js';
  import { labelAdminRoutes } from './api/labels.js';
  import { analyticsRoutes, reportsAdminRoutes, reportsRoutes } from './api/reports.js';
-@@ -71,6 +72,7 @@ export function createApp() {
+@@ -71,6 +72,8 @@ export function createApp() {
  
    app.get('/healthz', (c) => c.json({ ok: true }));
    app.route('/api/auth', authRoutes);
 +  app.route('/api/stack', stackhubRoutes);
++  if (stackhubGatewayEnabled) app.route('/', stackhubBrowserRoutes);
    app.route('/api/admin', adminRoutes);
    app.route('/api/admin', automationAdminRoutes);
    app.route('/api/admin', labelAdminRoutes);
@@ -264,13 +308,13 @@ index fdb9904..73f93a5 100644
        ['invalid_grant', 'workos_sign_in_required'].includes(body?.error) ? body.error : undefined,
 diff --git a/server/test/stackhub-gateway.test.ts b/server/test/stackhub-gateway.test.ts
 new file mode 100644
-index 0000000..2f03e61
+index 0000000..da4298c
 --- /dev/null
 +++ b/server/test/stackhub-gateway.test.ts
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,170 @@
 +import assert from 'node:assert/strict';
 +import { randomBytes } from 'node:crypto';
-+import { mkdtemp, rm } from 'node:fs/promises';
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
 +import { join } from 'node:path';
 +import { test } from 'node:test';
@@ -287,6 +331,9 @@ index 0000000..2f03e61
 +  await admin.connect();
 +  const schema = 'gateway_' + randomBytes(8).toString('hex');
 +  const dataDir = await mkdtemp(join(tmpdir(), 'damail-gateway-test-'));
++  const webDist = join(dataDir, 'web');
++  await mkdir(webDist);
++  await writeFile(join(webDist, 'index.html'), '<!doctype html><title>DaMail login UI</title>');
 +  let closePool: (() => Promise<void>) | undefined;
 +  t.after(async () => {
 +    await closePool?.();
@@ -310,7 +357,7 @@ index 0000000..2f03e61
 +  `);
 +  dbUrl.searchParams.set('options', `-c search_path=${schema}`);
 +  Object.assign(process.env, {
-+    DATABASE_URL: dbUrl.href, DATA_DIR: dataDir, MASTER_KEY: randomBytes(32).toString('hex'),
++    DATABASE_URL: dbUrl.href, DATA_DIR: dataDir, WEB_DIST: webDist, MASTER_KEY: randomBytes(32).toString('hex'),
 +    PUBLIC_URL: base, COOKIE_SECURE: 'true', DAMAIL_STACKHUB_AUTH: '1', DAMAIL_STACKHUB_ROUTER_KEY: key,
 +    DAMAIL_WORKOS_ISSUER: issuer,
 +    DAMAIL_WORKOS_PIPES_ORIGIN: 'https://stackhub.example.test',
@@ -319,11 +366,21 @@ index 0000000..2f03e61
 +
 +  let subject = 'user_owner';
 +  let signedOut = false;
++  let browserRedirect = '/';
++  let signInStarts = 0;
 +  let refreshes = 0;
 +  const refreshHandle = 'pipes_' + 'h'.repeat(43);
 +  t.mock.method(globalThis, 'fetch', async (address: string | URL, init: RequestInit) => {
 +    const url = new URL(address);
 +    const headers = new Headers(init.headers);
++    if (url.origin === 'http://127.0.0.1:18190' && url.pathname === '/google') {
++      assert.equal(headers.get('cookie'), null);
++      assert.equal(init.redirect, 'manual');
++      return new Response(null, { status: 303, headers: {
++        Location: '/api/oauth/google/start?via=stack' + url.search.replace('?', '&'),
++        'Set-Cookie': 'unexpected=1',
++      } });
++    }
 +    if (url.href === 'http://127.0.0.1:18190/google/token') {
 +      assert.match(headers.get('authorization') || '', /^Bearer [A-Za-z0-9_-]{43}$/);
 +      const form = new URLSearchParams(init.body as URLSearchParams);
@@ -335,6 +392,23 @@ index 0000000..2f03e61
 +    }
 +    assert.equal(url.origin, 'http://127.0.0.1:18191');
 +    assert.equal(headers.get('cookie'), gateway, 'the local DaMail cookie never goes to Auth');
++    if (url.pathname === '/login') {
++      assert.equal(headers.get('authorization'), null);
++      assert.equal(init.redirect, 'manual');
++      if (url.searchParams.has('ticket')) {
++        assert.equal(url.searchParams.get('ticket'), 'one-time-ticket');
++        assert.equal(url.searchParams.get('state'), 'callback-state');
++        const response = new Headers({ Location: browserRedirect });
++        response.append('Set-Cookie', '__Host-stackhub_session=' + 's'.repeat(43));
++        response.append('Set-Cookie', '__Host-stackhub_attempt=; Max-Age=0');
++        return new Response(null, { status: 303, headers: response });
++      }
++      assert.equal(url.search, '', 'the public SSO start is not a callback');
++      signInStarts++;
++      return new Response('<form method="post">StackHub sign-in</form>', { headers: {
++        'Content-Type': 'text/html', 'Content-Security-Policy': "default-src 'none'",
++      } });
++    }
 +    if (url.pathname === '/logout') {
 +      assert.equal(headers.get('origin'), base);
 +      signedOut = true;
@@ -348,6 +422,7 @@ index 0000000..2f03e61
 +  });
 +
 +  const { stackhubRoutes } = await import('../src/api/stackhub.js');
++  const { createApp } = await import('../src/app.js');
 +  const { authRoutes } = await import('../src/api/auth.js');
 +  const { googleBrokerToken } = await import('../src/services/google-broker.js');
 +  const { pool } = await import('../src/db/index.js');
@@ -355,6 +430,31 @@ index 0000000..2f03e61
 +  const request = (path: string, cookie = '', init: RequestInit = {}) => stackhubRoutes.request(base + path, {
 +    ...init, headers: { cookie, ...init.headers },
 +  });
++  const app = createApp();
++  const browser = (path: string) => app.request(base + path, {
++    headers: { cookie: gateway + '; dm_session=private', authorization: 'Bearer not-for-auth' },
++  });
++  const login = await browser('/login');
++  assert.equal(login.status, 200);
++  assert.match(await login.text(), /DaMail login UI/);
++  assert.equal(login.headers.get('cache-control'), 'no-store');
++  assert.match(await (await browser('/login?retry=1')).text(), /DaMail login UI/);
++  assert.equal(signInStarts, 0, 'opening the login page does not start SSO');
++  const start = await browser('/_stack/auth/start');
++  assert.equal(start.status, 200);
++  assert.match(await start.text(), /StackHub sign-in/);
++  assert.equal(start.headers.get('content-security-policy'), "default-src 'none'");
++  assert.equal(signInStarts, 1);
++  assert.equal((await app.request(base + '/api/auth/login', { method: 'POST' })).status, 404);
++  const callbackPath = '/login?ticket=one-time-ticket&state=callback-state';
++  const callback = await browser(callbackPath);
++  assert.equal(callback.headers.get('location'), '/');
++  assert.equal(callback.headers.getSetCookie().length, 2);
++  browserRedirect = '//untrusted.example.test';
++  assert.equal((await browser(callbackPath)).status, 502);
++  const google = await browser('/google?prompt=consent');
++  assert.equal(google.headers.get('location'), '/api/oauth/google/start?via=stack&prompt=consent');
++  assert.equal(google.headers.get('set-cookie'), null);
 +  assert.equal((await request('/check')).headers.get('location'), '/login');
 +  assert.equal((await request('/check', gateway)).headers.get('location'), '/api/stack/bridge');
 +  const bridge = await request('/bridge', gateway);
@@ -363,33 +463,103 @@ index 0000000..2f03e61
 +  assert.match(session, /^dm_session=/);
 +  assert.equal((await request('/check', gateway + '; ' + session)).status, 204);
 +  subject = 'user_other';
-+  assert.equal((await request('/bridge', gateway)).status, 403, 'matching email does not acquire the existing owner');
++  const differentAccount = await browser('/api/stack/bridge');
++  assert.equal(differentAccount.status, 403, 'matching email does not acquire the existing owner');
++  assert.equal(differentAccount.headers.get('referrer-policy'), 'same-origin');
++  assert.match(await differentAccount.text(), /<form method="post" action="\/logout">/);
 +  subject = 'user_owner';
 +  assert.equal((await request('/logout', gateway + '; ' + session, { method: 'POST',
 +    headers: { origin: 'https://outside.example.test' } })).status, 403);
++  assert.equal((await request('/logout', gateway + '; ' + session, { method: 'POST',
++    headers: { origin: 'null' } })).status, 403);
 +  const logout = await request('/logout', gateway + '; ' + session, { method: 'POST', headers: { origin: base } });
 +  assert.equal(logout.headers.get('location'), '/');
 +  assert(logout.headers.getSetCookie().some(cookie => cookie.startsWith('dm_session=;')));
 +  assert(logout.headers.getSetCookie().some(cookie => cookie.startsWith('__Host-stackhub_signed_out=')));
 +  const reused = await authRoutes.request(base + '/status', { headers: { cookie: session } });
++  assert.equal(reused.headers.get('cache-control'), 'no-store');
 +  assert.equal((await reused.json() as { user: unknown }).user, null);
 +  assert.equal((await googleBrokerToken({ grant_type: 'refresh_token', refresh_token: refreshHandle })).access_token, 'fixture-google-token');
 +  assert.equal(refreshes, 1);
 +});
 diff --git a/web/src/App.tsx b/web/src/App.tsx
-index ae59d26..941af4b 100644
+index ae59d26..bfc8b72 100644
 --- a/web/src/App.tsx
 +++ b/web/src/App.tsx
-@@ -40,7 +40,7 @@ import { ChannelsPage } from './pages/ai/ChannelsPage';
+@@ -1,10 +1,10 @@
+ import { publishIdentity } from './lib/liveSession';
+ import { useQuery } from '@tanstack/react-query';
+-import { Flex, Spin } from 'antd';
++import { Button, Flex, Spin } from 'antd';
+ import { useEffect } from 'react';
+ import { Navigate, Route, Routes, useLocation } from 'react-router';
+-import { api, type CurrentUser } from './api';
+-import { getLocale, isLocale, setLocale } from './i18n';
++import { getLocale, isLocale, setLocale, t } from './i18n';
++import { fetchAuthStatus } from './lib/authStatus';
+ import { hideSplash } from './lib/splash';
+ import { AppLayout } from './components/AppLayout';
+ import { AuthPage } from './pages/AuthPage';
+@@ -40,10 +40,13 @@ import { ChannelsPage } from './pages/ai/ChannelsPage';
  import { DeliveriesPage } from './pages/notify/DeliveriesPage';
  import { RulesPage } from './pages/ai/RulesPage';
  
 -type AuthStatus = { needsSetup: boolean; user: CurrentUser | null; workosSignIn?: boolean; workosLink?: boolean; workosLinked?: boolean };
-+type AuthStatus = { needsSetup: boolean; user: CurrentUser | null; workosSignIn?: boolean; workosLink?: boolean; workosLinked?: boolean; stackhubGateway?: boolean };
- 
+-
  export function App() {
-   const status = useQuery({ queryKey: ['auth'], queryFn: () => api<AuthStatus>('/api/auth/status') });
-@@ -80,7 +80,7 @@ export function App() {
+-  const status = useQuery({ queryKey: ['auth'], queryFn: () => api<AuthStatus>('/api/auth/status') });
++  const status = useQuery({
++    queryKey: ['auth'],
++    queryFn: () => fetchAuthStatus(getLocale()),
++    staleTime: 0,
++    refetchOnWindowFocus: true,
++  });
+   const userId = status.data?.user?.id;
+   useEffect(() => {
+     if (userId !== undefined) publishIdentity(userId);
+@@ -53,7 +56,12 @@ export function App() {
+   useEffect(() => {
+     if (isLocale(saved) && saved !== getLocale()) setLocale(saved);
+   }, [saved]);
+-  const { pathname } = useLocation();
++  const { pathname, search } = useLocation();
++  const gatewaySignIn = status.data?.stackhubGateway === true && status.data.user === null;
++  const redirectToLogin = gatewaySignIn && pathname !== '/login' && pathname !== '/oauth/result';
++  useEffect(() => {
++    if (redirectToLogin) window.location.replace('/login');
++  }, [redirectToLogin]);
+   const ready = !status.isPending || pathname === '/oauth/result';
+   useEffect(() => {
+     if (ready) hideSplash();
+@@ -62,14 +70,25 @@ export function App() {
+   // 授权结果页不经过登录，「登录已过期」这类错误也要能看到
+   if (pathname === '/oauth/result') return <OAuthResultPage />;
+ 
+-  if (status.isPending) {
++  if (status.isPending || redirectToLogin) {
+     return (
+       <Flex align="center" justify="center" style={{ height: '100%' }}>
+         <Spin size="large" />
+       </Flex>
+     );
+   }
+-  if (!status.data?.user) return <AuthPage mode={status.data?.needsSetup ? 'setup' : 'login'} workosSignIn={status.data?.workosSignIn} />;
++  if (!status.data) {
++    return (
++      <Flex align="center" justify="center" vertical gap="small" style={{ height: '100%' }}>
++        <span role="alert">{t.common.operationFailed}</span>
++        <Button loading={status.isFetching} onClick={() => void status.refetch()}>{t.common.retry}</Button>
++      </Flex>
++    );
++  }
++  if (gatewaySignIn) {
++    return <AuthPage mode="login" stackhubSignIn stackhubRetry={new URLSearchParams(search).get('retry') === '1'} />;
++  }
++  if (!status.data.user) return <AuthPage mode={status.data.needsSetup ? 'setup' : 'login'} workosSignIn={status.data.workosSignIn} />;
+ 
+   return (
+     <Routes>
+@@ -80,7 +99,7 @@ export function App() {
        <Route path="/ai/channels" element={<Navigate to="/notify/channels" replace />} />
        <Route path="/settings/rules" element={<Navigate to="/ai/rules" replace />} />
        <Route path="/settings/audit" element={<Navigate to="/audit" replace />} />
@@ -438,3 +608,170 @@ index a7f8f85..8503e31 100644
        await api('/api/auth/logout', { method: 'POST' });
        publishIdentity(null);
      } catch (e) {
+diff --git a/web/src/i18n/messages/auth.ts b/web/src/i18n/messages/auth.ts
+index 474e9c0..819b204 100644
+--- a/web/src/i18n/messages/auth.ts
++++ b/web/src/i18n/messages/auth.ts
+@@ -10,6 +10,8 @@ const zh = {
+   // 登录页
+   welcome: '欢迎回来',
+   welcomeSub: '登录你的 DaMail',
++  stackhubSignIn: '使用 StackHub 登录',
++  stackhubRetry: '登录未完成，请重试。',
+   setupTitle: '开始使用 DaMail',
+   usernamePlaceholder: '输入用户名',
+   passwordPlaceholder: '输入密码',
+@@ -69,6 +71,8 @@ const en: typeof zh = {
+   login: 'Sign in',
+   welcome: 'Welcome back',
+   welcomeSub: 'Sign in to your DaMail',
++  stackhubSignIn: 'Sign in with StackHub',
++  stackhubRetry: 'Sign-in did not complete. Please try again.',
+   setupTitle: 'Get started with DaMail',
+   usernamePlaceholder: 'Enter your username',
+   passwordPlaceholder: 'Enter your password',
+diff --git a/web/src/lib/authStatus.ts b/web/src/lib/authStatus.ts
+new file mode 100644
+index 0000000..9a5da74
+--- /dev/null
++++ b/web/src/lib/authStatus.ts
+@@ -0,0 +1,31 @@
++import type { CurrentUser } from '../api';
++
++export type AuthStatus = {
++  needsSetup: boolean;
++  user: CurrentUser | null;
++  workosSignIn?: boolean;
++  workosLink?: boolean;
++  workosLinked?: boolean;
++  stackhubGateway?: boolean;
++};
++
++export async function fetchAuthStatus(locale: string, request = fetch): Promise<AuthStatus> {
++  const response = await request('/api/auth/status', {
++    cache: 'no-store',
++    credentials: 'same-origin',
++    redirect: 'manual',
++    headers: { Accept: 'application/json', 'x-damail': '1', 'x-damail-locale': locale },
++  });
++  // The gateway redirects expired or incomplete sessions before this API runs.
++  if (response.type === 'opaqueredirect') {
++    return { needsSetup: false, user: null, stackhubGateway: true };
++  }
++  if (!response.ok) throw new Error('Could not check the current session.');
++  const data: unknown = await response.json();
++  if (!data || typeof data !== 'object' || !('needsSetup' in data) || typeof data.needsSetup !== 'boolean'
++      || !('user' in data) || (data.user !== null
++        && (typeof data.user !== 'object' || !('id' in data.user) || typeof data.user.id !== 'number'))) {
++    throw new Error('Invalid session response.');
++  }
++  return data as AuthStatus;
++}
+diff --git a/web/src/pages/AuthPage.tsx b/web/src/pages/AuthPage.tsx
+index 5c361d3..e933259 100644
+--- a/web/src/pages/AuthPage.tsx
++++ b/web/src/pages/AuthPage.tsx
+@@ -2,7 +2,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
+ import { useKeyboardViewport } from '../hooks/keyboardViewport';
+ import { useMediaQuery } from '../hooks/viewport';
+ import { t } from '../i18n';
+-import { AuthForm, LangSwitch, LogoMark } from './auth/AuthForm';
++import { AuthForm, LangSwitch, LogoMark, StackHubSignInForm } from './auth/AuthForm';
+ import { useAuthSubmit, type AuthMode } from './auth/useAuthSubmit';
+ import './auth/auth.css';
+ 
+@@ -67,7 +67,12 @@ function EnvelopeLine({ style }: { style?: CSSProperties }) {
+ }
+ 
+ /** 登录 / 初始化页：左侧打字标题和功能介绍，右侧表单；窄屏只留表单 */
+-export function AuthPage({ mode, workosSignIn }: { mode: AuthMode; workosSignIn?: boolean }) {
++export function AuthPage({ mode, workosSignIn, stackhubSignIn, stackhubRetry }: {
++  mode: AuthMode;
++  workosSignIn?: boolean;
++  stackhubSignIn?: boolean;
++  stackhubRetry?: boolean;
++}) {
+   const auth = useAuthSubmit(mode);
+   const word = useTypewriter(t.auth.typeWords);
+   // 和 auth.css 的单栏断点一致
+@@ -105,12 +110,9 @@ export function AuthPage({ mode, workosSignIn }: { mode: AuthMode; workosSignIn?
+       </section>
+       <main className="auth-main">
+         <LangSwitch className="auth-lang" />
+-        <AuthForm
+-          auth={auth}
+-          mode={mode}
+-          compact={compact}
+-          workosSignIn={workosSignIn}
+-        />
++        {stackhubSignIn ? <StackHubSignInForm compact={compact} retry={stackhubRetry} /> : (
++          <AuthForm auth={auth} mode={mode} compact={compact} workosSignIn={workosSignIn} />
++        )}
+         <div className="auth-main-foot">{t.auth.selfHosted}</div>
+       </main>
+     </div>
+diff --git a/web/src/pages/auth/AuthForm.tsx b/web/src/pages/auth/AuthForm.tsx
+index 8341bef..62d8793 100644
+--- a/web/src/pages/auth/AuthForm.tsx
++++ b/web/src/pages/auth/AuthForm.tsx
+@@ -39,6 +39,26 @@ export function LogoMark() {
+   );
+ }
+ 
++export function StackHubSignInForm({ compact, retry }: { compact?: boolean; retry?: boolean }) {
++  return (
++    <div className="auth-form auth-enter-form">
++      {compact && <LogoMark />}
++      <h2 className="auth-title">{t.auth.welcome}</h2>
++      <p className="auth-subtitle">{t.auth.welcomeSub}</p>
++      {retry && (
++        <div className="auth-alert auth-alert-other" role="alert">
++          <span className="auth-alert-icon"><ExclamationCircleFilled /></span>
++          <div className="auth-alert-body">{t.auth.stackhubRetry}</div>
++        </div>
++      )}
++      <Button type="primary" size="large" block className="auth-submit" href="/_stack/auth/start">
++        {t.auth.stackhubSignIn}
++        <ArrowRightOutlined className="auth-arrow" />
++      </Button>
++    </div>
++  );
++}
++
+ const ERROR_ICON: Record<ErrorKind, ReactNode> = {
+   wrong: <WarningFilled />,
+   locked: <StopOutlined />,
+diff --git a/web/test/auth-status.test.ts b/web/test/auth-status.test.ts
+new file mode 100644
+index 0000000..fe387d4
+--- /dev/null
++++ b/web/test/auth-status.test.ts
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { fetchAuthStatus } from '../src/lib/authStatus.ts';
++
++test('a gateway redirect asks the browser to restart StackHub sign-in', async () => {
++  const opaque = new Response(null);
++  Object.defineProperty(opaque, 'type', { value: 'opaqueredirect' });
++  const status = await fetchAuthStatus('en', async (url, options) => {
++    assert.equal(url, '/api/auth/status');
++    assert.equal(options?.redirect, 'manual');
++    assert.equal(options?.cache, 'no-store');
++    assert.equal(options?.credentials, 'same-origin');
++    return opaque;
++  });
++  assert.deepEqual(status, { needsSetup: false, user: null, stackhubGateway: true });
++});
++
++test('standalone password login still uses the actual session response', async () => {
++  const status = { needsSetup: false, user: null, stackhubGateway: false };
++  assert.deepEqual(await fetchAuthStatus('en', async () => Response.json(status)), status);
++});
++
++test('HTML, invalid JSON session data and backend errors are not password sign-in', async () => {
++  for (const response of [new Response('<html>Sign in</html>'), Response.json({}),
++    Response.json({ needsSetup: false, user: 'invalid' }), new Response(null, { status: 502 })]) {
++    await assert.rejects(() => fetchAuthStatus('en', async () => response));
++  }
++});

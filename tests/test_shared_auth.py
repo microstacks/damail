@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -26,12 +27,28 @@ class SharedAuth(unittest.TestCase):
             for path in [".block", "database/.block", "credentials/.block"]:
                 with self.subTest(path=path):
                     self.assertEqual(load(stack / path)["volumes"], load(ROOT / path)["volumes"])
-            self.assertEqual(load(stack / ".stack")["endpoints"], [{"port": 443, "protocol": "tcp"}])
+            router = load(stack / ".stack")
+            self.assertEqual(router["endpoints"], [
+                {"port": 80, "protocol": "tcp"},
+                {"port": 443, "protocol": "tcp"},
+            ])
+            self.assertEqual(router["volumes"], [
+                {"type": "volume", "source": "damail-tls", "target": "/data"},
+                {"type": "volume", "source": "microstacks-local-tls",
+                 "target": "/run/microstacks/tls", "readOnly": True},
+            ])
+            self.assertEqual(router["volumes"], load(ROOT / ".stack")["volumes"])
             self.assertNotIn("DAMAIL_WORKOS_CLIENT_ID", {value["key"] for value in load(stack / ".block")["env"]})
             self.assertEqual(load(stack / "stack-auth/.block")["endpoints"][0]["virtual"], 18191)
             google = load(stack / "google-auth/.block")
             self.assertEqual(google["endpoints"][0]["virtual"], 18190)
             self.assertIn({"key": "GOOGLE_AUTHORIZATION_PRODUCT", "value": "damail"}, google["env"])
+
+    def test_pinned_gateway_matches_caddy_source(self):
+        env = {item["key"]: item["value"] for item in load(ROOT / ".stack")["env"]}
+        caddy = base64.b64decode(env["DAMAIL_CADDYFILE"])
+        self.assertEqual(caddy, (ROOT / "shared-auth.Caddyfile").read_bytes())
+        self.assertIn(b"\ttls /run/microstacks/tls/local/wildcard.crt /run/microstacks/tls/local/wildcard.key\n", caddy)
 
     def test_credential_upgrade_keeps_postgres_password_and_stabilizes_router_key(self):
         with tempfile.TemporaryDirectory() as folder:
