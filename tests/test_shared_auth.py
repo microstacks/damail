@@ -1,0 +1,49 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+class SharedAuth(unittest.TestCase):
+    def test_stack_pins_components_and_keeps_existing_volumes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stack = Path(folder) / "damail"
+            image = lambda name: "microstacks/" + name + "@sha256:" + "a" * 64
+            subprocess.run([sys.executable, str(ROOT / "prepare_shared_auth.py"),
+                            "--image", image("damail"), "--auth-image", image("stackhub-auth"),
+                            "--google-image", image("google-authorization"),
+                            "--output", str(stack)], check=True)
+            for path in [".block", "database/.block", "credentials/.block"]:
+                with self.subTest(path=path):
+                    self.assertEqual(load(stack / path)["volumes"], load(ROOT / path)["volumes"])
+            self.assertEqual(load(stack / ".stack")["endpoints"], [{"port": 443, "protocol": "tcp"}])
+            self.assertNotIn("DAMAIL_WORKOS_CLIENT_ID", {value["key"] for value in load(stack / ".block")["env"]})
+            self.assertEqual(load(stack / "stack-auth/.block")["endpoints"][0]["virtual"], 18191)
+            google = load(stack / "google-auth/.block")
+            self.assertEqual(google["endpoints"][0]["virtual"], 18190)
+            self.assertIn({"key": "GOOGLE_AUTHORIZATION_PRODUCT", "value": "damail"}, google["env"])
+
+    def test_credential_upgrade_keeps_postgres_password_and_stabilizes_router_key(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "secrets.json"
+            original = {"postgres-password": "test-only", "database-url": "existing"}
+            store.write_text(json.dumps(original))
+            code = load(ROOT / "credentials/.block")["args"][-1]
+            env = {**os.environ, "MICROSTACKS_SECRET_FILE": str(store)}
+            subprocess.run([sys.executable, "-c", code], env=env, check=True)
+            result = load(store)
+            self.assertEqual(result["postgres-password"], original["postgres-password"])
+            self.assertEqual(result["database-url"], original["database-url"])
+            self.assertRegex(result["stackhub-router-key"], r"^[A-Za-z0-9_-]{43}$")
+            subprocess.run([sys.executable, "-c", code], env=env, check=True)
+            self.assertEqual(load(store), result)

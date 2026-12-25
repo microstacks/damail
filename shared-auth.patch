@@ -1,0 +1,440 @@
+diff --git a/server/src/api/auth.ts b/server/src/api/auth.ts
+index 86e73f2..73c13eb 100644
+--- a/server/src/api/auth.ts
++++ b/server/src/api/auth.ts
+@@ -8,6 +8,7 @@ import { audit, requestIp } from '../lib/audit.js';
+ import { hashPassword, verifyPassword } from '../lib/crypto.js';
+ import { isLocale, L, normalizeLocale, rememberUserLocale, t, type Locale } from '../i18n/index.js';
+ import { getWorkosDeviceStatus, workosDeviceRoutes } from './workos-device.js';
++import { stackhubGatewayEnabled } from './stackhub.js';
+ 
+ const credentials = z.object({
+   username: z.string().trim().min(1).max(64),
+@@ -106,9 +107,11 @@ export const authRoutes = new Hono<AppEnv>()
+     const [{ count }] = await db.select({ count: sql<number>`count(*)::int` }).from(users);
+     const uid = await readSession(c);
+     const user = uid ? await db.query.users.findFirst({ where: eq(users.id, uid) }) : null;
+-    return c.json({ needsSetup: count === 0, user: user ? publicUser(user) : null, ...await getWorkosDeviceStatus(user?.id ?? null, count === 0) });
++    return c.json({ needsSetup: count === 0, user: user ? publicUser(user) : null,
++      stackhubGateway: stackhubGatewayEnabled, ...await getWorkosDeviceStatus(user?.id ?? null, count === 0) });
+   })
+   .post('/setup', async (c) => {
++    if (stackhubGatewayEnabled) return c.notFound();
+     const body = credentials.safeParse(await c.req.json().catch(() => ({})));
+     if (!body.success) return c.json({ error: body.error.issues[0]?.message }, 400);
+     // 已经初始化过就直接拒绝，不白算哈希；哈希比较慢，放在锁外面算
+@@ -132,6 +135,7 @@ export const authRoutes = new Hono<AppEnv>()
+     return c.json(publicUser(created));
+   })
+   .post('/login', async (c) => {
++    if (stackhubGatewayEnabled) return c.notFound();
+     const body = loginCredentials.safeParse(await c.req.json().catch(() => ({})));
+     const attempted = body.success ? body.data.username.slice(0, 100) : undefined;
+     const user = body.success ? await db.query.users.findFirst({ where: eq(users.username, body.data.username) }) : null;
+@@ -195,6 +199,7 @@ export const authRoutes = new Hono<AppEnv>()
+     return c.json(publicUser(updated));
+   })
+   .post('/logout', async (c) => {
++    if (stackhubGatewayEnabled) return c.notFound();
+     // 和其他写请求一样要求 x-damail 头：退出会让所有设备下线，不能被同站的其他页面伪造请求触发
+     if (c.req.header('x-damail') !== '1') return c.json({ error: 'missing x-damail header' }, 403);
+     const uid = await readSession(c);
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+index 49c2a94..3518efc 100644
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -4,6 +4,7 @@ import { readSession, requireSession, sessionBinding, type AppEnv } from '../aut
+ import { audit } from '../lib/audit.js';
+ import { OAUTH_PROVIDERS, beginBrokerLogin, completeOAuth, finishBrokerLogin, getOAuthConfig, oauthAuthorizeUrl, saveOAuthConfig, takeBrokerHandoff, type OAuthProvider } from '../services/oauth.js';
+ import { GoogleBrokerError, googleBrokerOrigin, googlePipesTarget } from '../services/google-broker.js';
++import { stackhubGatewayEnabled } from './stackhub.js';
+ import { syncEngine } from '../sync/engine.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -51,6 +52,9 @@ export const oauthRoutes = new Hono<AppEnv>()
+         c.header('Cache-Control', 'no-store');
+         c.header('Referrer-Policy', 'no-referrer');
+         if (googlePipesTarget) {
++          if (stackhubGatewayEnabled && c.req.query('via') !== 'stack') {
++            return c.redirect('/google?' + new URLSearchParams({ launch: c.req.query('launch') ?? '' }), 303);
++          }
+           const attempt = takeBrokerHandoff(c.req.query('launch') ?? '', c.var.auth.userId, sessionBinding(c));
+           if (!attempt) return c.redirect(back(p, { oauth_error: 'Start Gmail authorization from DaMail’s Mail accounts page.' }));
+           const nonce = randomBytes(16).toString('base64url');
+diff --git a/server/src/api/stackhub.ts b/server/src/api/stackhub.ts
+new file mode 100644
+index 0000000..b42c53d
+--- /dev/null
++++ b/server/src/api/stackhub.ts
+@@ -0,0 +1,94 @@
++import { Hono, type Context } from 'hono';
++import { z } from 'zod';
++import { clearSession, issueSession, readSession, revokeSessions, type AppEnv } from '../auth/index.js';
++import { rememberWorkosMailProof } from '../auth/workos-mail-proof.js';
++import { config } from '../config.js';
++import { audit } from '../lib/audit.js';
++import { acceptGatewayOwner, readOwner } from './workos-device.js';
++
++export const stackhubGatewayEnabled = process.env.DAMAIL_STACKHUB_AUTH === '1';
++const authOrigin = 'http://127.0.0.1:18191';
++const routerKey = process.env.DAMAIL_STACKHUB_ROUTER_KEY;
++const issuer = process.env.DAMAIL_WORKOS_ISSUER;
++if (stackhubGatewayEnabled && (!routerKey || !/^[A-Za-z0-9_-]{43,128}$/.test(routerKey) ||
++    !issuer || new URL(issuer).origin !== issuer || !issuer.startsWith('https:') ||
++    config.publicUrl !== 'https://damail.microstacks.local' || !config.cookieSecure)) {
++  throw new Error('DaMail gateway requires its HTTPS local origin, secure cookies, WorkOS issuer, and private router key.');
++}
++const identity = z.object({
++  issuer: z.url(),
++  subject: z.string().regex(/^user_[A-Za-z0-9]{1,128}$/),
++  email: z.email().max(254),
++  proof: z.string().min(1).max(16384).optional(),
++});
++const gatewayCookies = (c: Context) => (c.req.header('cookie') ?? '').split(';').map(value => value.trim())
++  .filter(value => /^__Host-stackhub_(?:session|attempt|signed_out)=[A-Za-z0-9_-]{43}$/.test(value)).join('; ');
++
++async function sharedSession(c: Context, proof = false) {
++  const cookie = gatewayCookies(c);
++  if (!cookie.includes('__Host-stackhub_session=')) return null;
++  const response = await fetch(authOrigin + '/session' + (proof ? '?proof=1' : ''), {
++    headers: { Cookie: cookie, Authorization: 'Bearer ' + routerKey },
++    redirect: 'error', signal: AbortSignal.timeout(5000),
++  });
++  if (response.status === 401) return null;
++  if (!response.ok) throw new Error('Could not verify the local sign-in session.');
++  const verified = identity.parse(await response.json());
++  if (verified.issuer !== issuer) throw new Error('Unexpected sign-in issuer.');
++  return verified;
++}
++
++export const stackhubRoutes = new Hono<AppEnv>()
++  .use('*', async (c, next) => {
++    if (!stackhubGatewayEnabled) return c.notFound();
++    c.header('Cache-Control', 'no-store');
++    await next();
++  })
++  .get('/check', async (c) => {
++    const verified = await sharedSession(c);
++    if (!verified) return c.redirect('/login', 303);
++    const uid = await readSession(c);
++    if (!uid) return c.redirect('/api/stack/bridge', 303);
++    const owner = await readOwner();
++    if (owner?.issuer !== verified.issuer || owner.subject !== verified.subject || owner.userId !== uid) {
++      return c.redirect('/api/stack/bridge', 303);
++    }
++    return c.body(null, 204);
++  })
++  .get('/bridge', async (c) => {
++    const verified = await sharedSession(c, true);
++    if (!verified) return c.redirect('/login', 303);
++    const owner = await acceptGatewayOwner(verified);
++    if (!owner) {
++      c.header('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
++      return c.html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
++        <title>DaMail access</title><h1>This account is not linked to DaMail</h1>
++        <p>Use the StackHub account linked by the DaMail owner.</p>
++        <form method="post" action="/logout"><button>Use a different account</button></form></html>`, 403);
++    }
++    const binding = await issueSession(c, owner);
++    if (!binding) return c.text('DaMail could not start the session.', 409);
++    rememberWorkosMailProof(binding, verified.proof);
++    audit(`user:${owner.id}`, 'auth.workos_login');
++    return c.redirect('/', 303);
++  })
++  .post('/logout', async (c) => {
++    if (c.req.header('origin') !== config.publicUrl) return c.json({ error: 'Forbidden' }, 403);
++    const response = await fetch(authOrigin + '/logout', {
++      method: 'POST',
++      headers: { Cookie: gatewayCookies(c), Origin: config.publicUrl },
++      body: new URLSearchParams({ action: 'logout' }),
++      redirect: 'manual', signal: AbortSignal.timeout(5000),
++    });
++    if (response.status !== 303 || response.headers.get('location') !== '/') {
++      return c.json({ error: 'DaMail could not sign out.' }, 502);
++    }
++    const uid = await readSession(c);
++    if (uid) {
++      await revokeSessions(uid);
++      audit(`user:${uid}`, 'auth.logout');
++    }
++    clearSession(c);
++    for (const cookie of response.headers.getSetCookie()) c.header('Set-Cookie', cookie, { append: true });
++    return c.redirect('/', 303);
++  });
+diff --git a/server/src/api/workos-device.ts b/server/src/api/workos-device.ts
+index 784ba81..2ca313c 100644
+--- a/server/src/api/workos-device.ts
++++ b/server/src/api/workos-device.ts
+@@ -14,7 +14,8 @@ import { audit } from '../lib/audit.js';
+ import { codexBrowserOrigin } from '../lib/browser-origin.js';
+ import { hashPassword, sha256 } from '../lib/crypto.js';
+ 
+-const setup = workosDeviceConfig(process.env.DAMAIL_WORKOS_ISSUER, process.env.DAMAIL_WORKOS_CLIENT_ID, config.publicUrl);
++const setup = process.env.DAMAIL_STACKHUB_AUTH === '1' ? null
++  : workosDeviceConfig(process.env.DAMAIL_WORKOS_ISSUER, process.env.DAMAIL_WORKOS_CLIENT_ID, config.publicUrl);
+ const ownerKey = 'auth.workos.device.owner';
+ const ownerSchema = z.object({ userId: z.number().int().positive(), issuer: z.url(), subject: z.string().min(1) });
+ const startSchema = z.discriminatedUnion('mode', [
+@@ -196,11 +197,19 @@ async function acceptOwner(operation: Operation, issuer: string, subject: string
+   });
+ }
+ 
+-async function readOwner() {
++export async function readOwner() {
+   const setting = await db.query.settings.findFirst({ where: eq(settings.key, ownerKey) });
+   return setting ? ownerSchema.parse(setting.value) : null;
+ }
+ 
++export async function acceptGatewayOwner(identity: { issuer: string; subject: string; email: string }) {
++  const { issuer, subject, email } = identity;
++  const owner = await readOwner();
++  if (owner) return acceptOwner({ kind: 'sign-in' }, issuer, subject, email);
++  if (await db.$count(users)) return null;
++  return acceptOwner({ kind: 'create', locale: 'en' }, issuer, subject, email);
++}
++
+ function attemptForRequest(c: Context) {
+   const nonce = getCookie(c, cookie.name);
+   return nonce && /^[A-Za-z0-9_-]{43}$/.test(nonce) ? sha256(nonce) : null;
+diff --git a/server/src/app.ts b/server/src/app.ts
+index 880744e..7b3b2ae 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -8,6 +8,7 @@ import { secureHeaders } from 'hono/secure-headers';
+ import { ZodError } from 'zod';
+ import { adminRoutes } from './api/admin.js';
+ import { authRoutes } from './api/auth.js';
++import { stackhubRoutes } from './api/stackhub.js';
+ import { automationAdminRoutes, channelListRoutes, rulesRoutes } from './api/automation.js';
+ import { labelAdminRoutes } from './api/labels.js';
+ import { analyticsRoutes, reportsAdminRoutes, reportsRoutes } from './api/reports.js';
+@@ -71,6 +72,7 @@ export function createApp() {
+ 
+   app.get('/healthz', (c) => c.json({ ok: true }));
+   app.route('/api/auth', authRoutes);
++  app.route('/api/stack', stackhubRoutes);
+   app.route('/api/admin', adminRoutes);
+   app.route('/api/admin', automationAdminRoutes);
+   app.route('/api/admin', labelAdminRoutes);
+diff --git a/server/src/lib/browser-origin.ts b/server/src/lib/browser-origin.ts
+index 3c742dd..d2376c0 100644
+--- a/server/src/lib/browser-origin.ts
++++ b/server/src/lib/browser-origin.ts
+@@ -1,5 +1,4 @@
+-const local = 'http://damail.microstacks.local';
+-
+ export function codexBrowserOrigin() {
+-  return process.env.DAMAIL_BROWSER_ORIGIN === local ? local : undefined;
++  const origin = process.env.DAMAIL_BROWSER_ORIGIN;
++  if (origin === 'http://damail.microstacks.local' || origin === 'https://damail.microstacks.local') return origin;
+ }
+diff --git a/server/src/services/google-broker.ts b/server/src/services/google-broker.ts
+index fdb9904..73f93a5 100644
+--- a/server/src/services/google-broker.ts
++++ b/server/src/services/google-broker.ts
+@@ -18,11 +18,16 @@ function httpsOrigin(key: string) {
+ 
+ const legacyOrigin = httpsOrigin('DAMAIL_GOOGLE_BROKER_URL');
+ const pipesOrigin = httpsOrigin('DAMAIL_WORKOS_PIPES_ORIGIN');
+-if (pipesOrigin && (!process.env.DAMAIL_WORKOS_ISSUER || !process.env.DAMAIL_WORKOS_CLIENT_ID)) {
+-  throw new Error('DaMail Gmail Pipes requires a public StackHub device sign-in client.');
++if (pipesOrigin && (!process.env.DAMAIL_WORKOS_ISSUER ||
++    (process.env.DAMAIL_STACKHUB_AUTH !== '1' && !process.env.DAMAIL_WORKOS_CLIENT_ID))) {
++  throw new Error('DaMail Gmail Pipes requires StackHub sign-in.');
+ }
+ export const googlePipesTarget = pipesOrigin && `${pipesOrigin}/api/damail/gmail`;
+ export const googleBrokerOrigin = googlePipesTarget || legacyOrigin;
++const component = process.env.DAMAIL_GMAIL_COMPONENT_ORIGIN;
++if (component && (component !== 'http://127.0.0.1:18190' || !googlePipesTarget)) {
++  throw new Error('The mounted DaMail Google authorization component requires a fixed loopback address and WorkOS Pipes.');
++}
+ 
+ const installation = (target: string) => createHmac('sha256', config.masterKey)
+   .update(`damail/google-broker/v1/${target}`).digest('base64url');
+@@ -40,7 +45,9 @@ export class GoogleBrokerError extends Error {
+ async function request(target: string | undefined, path: string, init: RequestInit = {}): Promise<unknown> {
+   if (!target || (target !== legacyOrigin && target !== googlePipesTarget)) throw new GoogleBrokerError();
+   try {
+-    const r = await fetch(target + path, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) });
++    const url = component && target === googlePipesTarget
++      ? component + path.replace(/^\/v1\/google\//, '/google/') : target + path;
++    const r = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) });
+     const body = await r.json();
+     if (!r.ok) throw new GoogleBrokerError(
+       ['invalid_grant', 'workos_sign_in_required'].includes(body?.error) ? body.error : undefined,
+diff --git a/server/test/stackhub-gateway.test.ts b/server/test/stackhub-gateway.test.ts
+new file mode 100644
+index 0000000..2f03e61
+--- /dev/null
++++ b/server/test/stackhub-gateway.test.ts
+@@ -0,0 +1,108 @@
++import assert from 'node:assert/strict';
++import { randomBytes } from 'node:crypto';
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import pg from 'pg';
++
++test('the shared gateway owns sign-in and logout, and Gmail tokens use the private mount', async t => {
++  const base = 'https://damail.microstacks.local';
++  const issuer = 'https://stackhub-test.authkit.app';
++  const gateway = '__Host-stackhub_session=' + 'g'.repeat(43);
++  const key = 'r'.repeat(43);
++  const dbUrl = new URL(process.env.TEST_DATABASE_URL || 'postgres://damail:damail@127.0.0.1:55434/damail_test');
++  assert.match(dbUrl.pathname, /test/i);
++  const admin = new pg.Client({ connectionString: dbUrl.href });
++  await admin.connect();
++  const schema = 'gateway_' + randomBytes(8).toString('hex');
++  const dataDir = await mkdtemp(join(tmpdir(), 'damail-gateway-test-'));
++  let closePool: (() => Promise<void>) | undefined;
++  t.after(async () => {
++    await closePool?.();
++    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
++    await admin.end();
++    await rm(dataDir, { recursive: true, force: true });
++  });
++  await admin.query(`
++    CREATE SCHEMA ${schema};
++    CREATE TABLE ${schema}.users (
++      id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, username TEXT NOT NULL UNIQUE,
++      password_hash TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'en', mail_layout TEXT NOT NULL DEFAULT 'thread',
++      session_epoch INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
++    );
++    CREATE TABLE ${schema}.settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
++    CREATE TABLE ${schema}.audit_logs (
++      id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
++      account_id INTEGER, target TEXT, detail JSONB, source TEXT, ip TEXT, user_agent TEXT,
++      status INTEGER, duration_ms INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
++    );
++  `);
++  dbUrl.searchParams.set('options', `-c search_path=${schema}`);
++  Object.assign(process.env, {
++    DATABASE_URL: dbUrl.href, DATA_DIR: dataDir, MASTER_KEY: randomBytes(32).toString('hex'),
++    PUBLIC_URL: base, COOKIE_SECURE: 'true', DAMAIL_STACKHUB_AUTH: '1', DAMAIL_STACKHUB_ROUTER_KEY: key,
++    DAMAIL_WORKOS_ISSUER: issuer,
++    DAMAIL_WORKOS_PIPES_ORIGIN: 'https://stackhub.example.test',
++    DAMAIL_GMAIL_COMPONENT_ORIGIN: 'http://127.0.0.1:18190',
++  });
++
++  let subject = 'user_owner';
++  let signedOut = false;
++  let refreshes = 0;
++  const refreshHandle = 'pipes_' + 'h'.repeat(43);
++  t.mock.method(globalThis, 'fetch', async (address: string | URL, init: RequestInit) => {
++    const url = new URL(address);
++    const headers = new Headers(init.headers);
++    if (url.href === 'http://127.0.0.1:18190/google/token') {
++      assert.match(headers.get('authorization') || '', /^Bearer [A-Za-z0-9_-]{43}$/);
++      const form = new URLSearchParams(init.body as URLSearchParams);
++      assert.equal(form.get('refresh_token'), refreshHandle);
++      assert.equal(form.get('client_id'), 'microstacks-damail');
++      assert(!form.has('client_secret'));
++      refreshes++;
++      return Response.json({ access_token: 'fixture-google-token', expires_in: 3600, scope: 'https://mail.google.com/' });
++    }
++    assert.equal(url.origin, 'http://127.0.0.1:18191');
++    assert.equal(headers.get('cookie'), gateway, 'the local DaMail cookie never goes to Auth');
++    if (url.pathname === '/logout') {
++      assert.equal(headers.get('origin'), base);
++      signedOut = true;
++      return new Response(null, { status: 303, headers: {
++        Location: '/', 'Set-Cookie': '__Host-stackhub_signed_out=' + 's'.repeat(43) + '; Path=/; Secure; HttpOnly',
++      } });
++    }
++    assert.equal(headers.get('authorization'), 'Bearer ' + key);
++    return signedOut ? Response.json({}, { status: 401 }) : Response.json({ issuer, subject, email: 'same@example.test',
++      ...(url.search === '?proof=1' && { proof: 'fixture-proof' }) });
++  });
++
++  const { stackhubRoutes } = await import('../src/api/stackhub.js');
++  const { authRoutes } = await import('../src/api/auth.js');
++  const { googleBrokerToken } = await import('../src/services/google-broker.js');
++  const { pool } = await import('../src/db/index.js');
++  closePool = () => pool.end();
++  const request = (path: string, cookie = '', init: RequestInit = {}) => stackhubRoutes.request(base + path, {
++    ...init, headers: { cookie, ...init.headers },
++  });
++  assert.equal((await request('/check')).headers.get('location'), '/login');
++  assert.equal((await request('/check', gateway)).headers.get('location'), '/api/stack/bridge');
++  const bridge = await request('/bridge', gateway);
++  assert.equal(bridge.headers.get('location'), '/');
++  const session = bridge.headers.getSetCookie()[0]!.split(';')[0]!;
++  assert.match(session, /^dm_session=/);
++  assert.equal((await request('/check', gateway + '; ' + session)).status, 204);
++  subject = 'user_other';
++  assert.equal((await request('/bridge', gateway)).status, 403, 'matching email does not acquire the existing owner');
++  subject = 'user_owner';
++  assert.equal((await request('/logout', gateway + '; ' + session, { method: 'POST',
++    headers: { origin: 'https://outside.example.test' } })).status, 403);
++  const logout = await request('/logout', gateway + '; ' + session, { method: 'POST', headers: { origin: base } });
++  assert.equal(logout.headers.get('location'), '/');
++  assert(logout.headers.getSetCookie().some(cookie => cookie.startsWith('dm_session=;')));
++  assert(logout.headers.getSetCookie().some(cookie => cookie.startsWith('__Host-stackhub_signed_out=')));
++  const reused = await authRoutes.request(base + '/status', { headers: { cookie: session } });
++  assert.equal((await reused.json() as { user: unknown }).user, null);
++  assert.equal((await googleBrokerToken({ grant_type: 'refresh_token', refresh_token: refreshHandle })).access_token, 'fixture-google-token');
++  assert.equal(refreshes, 1);
++});
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+index ae59d26..941af4b 100644
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -40,7 +40,7 @@ import { ChannelsPage } from './pages/ai/ChannelsPage';
+ import { DeliveriesPage } from './pages/notify/DeliveriesPage';
+ import { RulesPage } from './pages/ai/RulesPage';
+ 
+-type AuthStatus = { needsSetup: boolean; user: CurrentUser | null; workosSignIn?: boolean; workosLink?: boolean; workosLinked?: boolean };
++type AuthStatus = { needsSetup: boolean; user: CurrentUser | null; workosSignIn?: boolean; workosLink?: boolean; workosLinked?: boolean; stackhubGateway?: boolean };
+ 
+ export function App() {
+   const status = useQuery({ queryKey: ['auth'], queryFn: () => api<AuthStatus>('/api/auth/status') });
+@@ -80,7 +80,7 @@ export function App() {
+       <Route path="/ai/channels" element={<Navigate to="/notify/channels" replace />} />
+       <Route path="/settings/rules" element={<Navigate to="/ai/rules" replace />} />
+       <Route path="/settings/audit" element={<Navigate to="/audit" replace />} />
+-      <Route element={<AppLayout userId={status.data.user.id} username={status.data.user.username} workosLink={status.data.workosLink} workosLinked={status.data.workosLinked} />}>
++      <Route element={<AppLayout userId={status.data.user.id} username={status.data.user.username} workosLink={status.data.workosLink} workosLinked={status.data.workosLinked} stackhubGateway={status.data.stackhubGateway} />}>
+         <Route path="/" element={<OverviewPage username={status.data.user.username} />} />
+         <Route path="/mail" element={<MailPage user={status.data.user} />} />
+         <Route path="/outbox" element={<OutboxPage />} />
+diff --git a/web/src/components/AppLayout.tsx b/web/src/components/AppLayout.tsx
+index a7f8f85..8503e31 100644
+--- a/web/src/components/AppLayout.tsx
++++ b/web/src/components/AppLayout.tsx
+@@ -216,17 +216,17 @@ const STATUS_TOKEN: Record<Exclude<AccountSummary['status'], 'idle'>, 'colorPrim
+   disabled: 'colorTextQuaternary',
+ };
+ 
+-type ShellProps = { username: string; userId: number; workosLink?: boolean; workosLinked?: boolean };
++type ShellProps = { username: string; userId: number; workosLink?: boolean; workosLinked?: boolean; stackhubGateway?: boolean };
+ 
+-export function AppLayout({ username, userId, workosLink, workosLinked }: ShellProps) {
++export function AppLayout({ username, userId, workosLink, workosLinked, stackhubGateway }: ShellProps) {
+   return (
+     <ComposeProvider>
+-      <Shell userId={userId} username={username} workosLink={workosLink} workosLinked={workosLinked} />
++      <Shell userId={userId} username={username} workosLink={workosLink} workosLinked={workosLinked} stackhubGateway={stackhubGateway} />
+     </ComposeProvider>
+   );
+ }
+ 
+-function Shell({ username, userId, workosLink, workosLinked }: ShellProps) {
++function Shell({ username, userId, workosLink, workosLinked, stackhubGateway }: ShellProps) {
+   useLiveEvents(userId);
+   const compose = useCompose();
+   const pending = usePendingDrafts();
+@@ -782,6 +782,13 @@ function Shell({ username, userId, workosLink, workosLinked }: ShellProps) {
+   // 不能直接 qc.clear()：登录状态的查询也会被删掉，页面收不到变化，看起来点了没反应
+   const logout = async () => {
+     try {
++      if (stackhubGateway) {
++        const response = await fetch('/logout', { method: 'POST', redirect: 'manual' });
++        if (response.type !== 'opaqueredirect') throw new Error(t.common.requestFailed(response.status));
++        publishIdentity(null);
++        window.location.replace('/');
++        return;
++      }
+       await api('/api/auth/logout', { method: 'POST' });
+       publishIdentity(null);
+     } catch (e) {

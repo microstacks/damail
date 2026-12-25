@@ -1,0 +1,46 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+https://damail.microstacks.local {
+	tls internal
+	@assets path /assets/* /favicon.ico
+	route {
+		handle /login {
+			reverse_proxy 127.0.0.1:18191
+		}
+		handle /logout {
+			route {
+				@post method POST
+				rewrite @post /api/stack/logout
+				reverse_proxy @post 127.0.0.1:80
+				redir * / 303
+			}
+		}
+		handle /api/stack/bridge {
+			reverse_proxy 127.0.0.1:80
+		}
+		handle /api/stack/* {
+			respond 404
+		}
+		handle /google/* {
+			respond 404
+		}
+		handle /healthz {
+			reverse_proxy 127.0.0.1:80
+		}
+		handle @assets {
+			reverse_proxy 127.0.0.1:80
+		}
+		forward_auth 127.0.0.1:80 {
+			uri /api/stack/check
+		}
+		handle /google {
+			reverse_proxy 127.0.0.1:18190
+		}
+		handle {
+			reverse_proxy 127.0.0.1:80
+		}
+	}
+}

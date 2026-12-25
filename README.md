@@ -137,6 +137,10 @@ configure Telegram, Teams or WhatsApp.
 
 ## Build
 
+The [shared Auth and Google preview](docs/shared-auth.md) runs DaMail on
+`https://damail.microstacks.local` with browser-based StackHub sign-in.
+The existing HTTP and device sign-in deployments remain available.
+
 The image uses [DaMail](https://github.com/gopkg-dev/damail), MIT licensed,
 at commit `cb7f52ccac44c764f9f204dae8f5799203f9e4c9`. The patch adds direct and
 brokered Gmail OAuth options and the ChatGPT plan provider for the assistant.

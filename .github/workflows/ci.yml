@@ -56,6 +56,7 @@ jobs:
           for patch in damail.patch workos-device.patch codex-device.patch workos-pipes.patch; do
             git -C "$source" apply "$PWD/$patch"
           done
+          git -C "$source" apply "$PWD/shared-auth.patch"
           docker buildx build --platform "linux/$ARCH" --load --tag "$IMAGE" "$source"
       - name: Smoke test Codex device login and chat
         run: sh tests/codex-device.smoke.sh "$IMAGE"
@@ -66,4 +67,9 @@ jobs:
           docker buildx build --target build --load --tag damail-ci:build "$RUNNER_TEMP/damail-source"
           docker run --rm --network host -w /src/server \
             -e TEST_DATABASE_URL=postgresql://damail:damail-test-only@127.0.0.1:55434/damail_test \
-            damail-ci:build node --import tsx --test test/workos-device.test.ts
+            damail-ci:build node --import tsx --test --test-concurrency=1 --test-force-exit \
+              test/workos-device.test.ts test/stackhub-gateway.test.ts
+      - name: Verify shared gateway routes and private Gmail endpoints
+        run: |
+          sh tests/shared-auth-gateway.smoke.sh
+          python3 -m unittest discover -s tests

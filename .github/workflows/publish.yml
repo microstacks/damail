@@ -2,8 +2,8 @@ name: Publish DaMail image
 
 on:
   push:
-    branches: [workos-pipes]
-    paths: [.github/workflows/publish.yml, '*.patch']
+    branches: [workos-pipes, shared-auth]
+    paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, 'credentials/**']
   workflow_dispatch:
     inputs:
       pin_stack:
@@ -25,6 +25,8 @@ concurrency:
 env:
   IMAGE: microstacks/damail
   UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
+  AUTH_IMAGE: microstacks/stackhub-auth@sha256:9e223aaad4c4a7ccd123a25429a0f24b58e60336aa6586cf1228b8ec6f813fde
+  GOOGLE_REV: 7ae3d24ea15102d83b6e13ec75b870da29b66926
 
 jobs:
   build:
@@ -59,6 +61,7 @@ jobs:
           for patch in damail.patch workos-device.patch codex-device.patch workos-pipes.patch; do
             git -C "$source" apply "$PWD/$patch"
           done
+          git -C "$source" apply "$PWD/shared-auth.patch"
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
@@ -102,7 +105,7 @@ jobs:
           printf 'Published `%s` for AMD64 and ARM64.\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
 
   pin:
-    if: github.event_name == 'push' || inputs.pin_stack
+    if: github.ref_name != 'shared-auth' && (github.event_name == 'push' || inputs.pin_stack)
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -139,6 +142,78 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add -- .block
             git commit -m 'Pin the published DaMail image'
+            git push origin "HEAD:$GITHUB_REF"
+          fi
+          printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" damail.microstacks.local`\n' \
+            "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+  shared-google:
+    if: github.repository == 'microstacks/damail' && github.ref_name == 'shared-auth'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      image: ${{ steps.image.outputs.pin }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: Stackhub-cloud/google
+          ref: ${{ env.GOOGLE_REV }}
+          persist-credentials: false
+      - name: Verify both Google mounts
+        run: |
+          sh tests/smoke.sh
+          sh tests/smoke.sh damail
+      - name: Publish and verify the Google component
+        id: image
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "${DOCKERHUB_TOKEN:?}" |
+            docker login --username "${DOCKERHUB_USERNAME:?}" --password-stdin
+          docker buildx create --driver docker-container --use
+          image=microstacks/google-authorization
+          tag="$image:damail-$GOOGLE_REV-$GITHUB_RUN_ID"
+          docker buildx build --platform linux/amd64,linux/arm64 --push --tag "$tag" .
+          docker buildx imagetools inspect --raw "$tag" > "$RUNNER_TEMP/google.json"
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' \
+            "$RUNNER_TEMP/google.json"
+          digest=$(sha256sum "$RUNNER_TEMP/google.json" | cut -d ' ' -f 1)
+          printf 'pin=%s@sha256:%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+
+  pin-shared:
+    if: github.ref_name == 'shared-auth' && (github.event_name == 'push' || inputs.pin_stack)
+    needs: [publish, shared-google]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - name: Verify staging and pin all three images
+        env:
+          PINNED_IMAGE: ${{ needs.publish.outputs.image }}
+          GOOGLE_IMAGE: ${{ needs.shared-google.outputs.image }}
+          PIPES_ORIGIN: ${{ vars.DAMAIL_WORKOS_PIPES_ORIGIN || 'https://stackhub-oauth.onrender.com' }}
+        run: |
+          origin=${PIPES_ORIGIN%/}
+          [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]]
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/damail/gmail/health" |
+            jq -e '.ok == true and .provider == "workos-pipes" and .https_handoff == true'
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/workos/local/health" |
+            jq -e '.ok == true and .damail == true'
+          docker buildx imagetools inspect --raw "$AUTH_IMAGE" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          python3 prepare_shared_auth.py --image "$PINNED_IMAGE" --auth-image "$AUTH_IMAGE" --google-image "$GOOGLE_IMAGE" \
+            --pipes-origin "$origin" --output "$RUNNER_TEMP/damail"
+          for path in .block .stack stack-auth google-auth; do
+            cp -R "$RUNNER_TEMP/damail/$path" .
+          done
+          git add -- .block .stack stack-auth google-auth
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Pin the DaMail shared-auth preview images'
             git push origin "HEAD:$GITHUB_REF"
           fi
           printf '\nMac test: `stack deploy "github.com/microstacks/damail?ref=%s" damail.microstacks.local`\n' \
