@@ -52,8 +52,9 @@ https://damail.microstacks.local {
 			uri /api/stack/check
 		}
 		handle @google_complete {
-			rewrite * /oauth/result?provider=google&broker_attempt={http.request.uri.query.attempt}&pipes_returned=1
-			reverse_proxy 127.0.0.1:80
+		@valid_google_attempt expression `{http.request.uri.query.attempt}.matches('^[A-Za-z0-9_-]{43}$')`
+		redir @valid_google_attempt /oauth/result?provider=google&broker_attempt={http.request.uri.query.attempt}&pipes_returned=1 303
+		respond "Invalid Gmail authorization response." 400
 		}
 		handle @microsoft_complete {
 			rewrite * /api/oauth/microsoft/complete?microsoft_attempt={http.request.uri.query.attempt}

@@ -71,6 +71,7 @@ class SharedAuth(unittest.TestCase):
         env = {item["key"]: item["value"] for item in load(ROOT / ".stack")["env"]}
         caddy = base64.b64decode(env["DAMAIL_CADDYFILE"])
         self.assertIn(b"\ttls /run/microstacks/tls/local/wildcard.crt /run/microstacks/tls/local/wildcard.key\n", caddy)
+        self.assertEqual(caddy, (ROOT / "shared-auth.Caddyfile").read_bytes())
 
     def test_credential_upgrade_keeps_postgres_password_and_stabilizes_router_key(self):
         with tempfile.TemporaryDirectory() as folder:

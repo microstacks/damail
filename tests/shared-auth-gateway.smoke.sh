@@ -29,7 +29,7 @@ fixture='
 		respond /google/token PRIVATE_ONLY
 		redir /microsoft /api/oauth/microsoft/authorize 303
 		respond /microsoft/token PRIVATE_ONLY
-		respond /oauth/result "GMAIL_COMPLETION:{http.request.uri.query}"
+		respond /oauth/result OAUTH_RESULT_PAGE
 		respond /api/oauth/microsoft/complete "OUTLOOK_COMPLETION:{http.request.uri.query}"
 		respond / DAMAIL
 	}
@@ -75,7 +75,11 @@ $fixture" caddy:2 -ec '
 	check GET /microsoft owner=valid "Location: /api/oauth/microsoft/authorize"
 	check POST /microsoft/token owner=valid "HTTP/1.1 404 Not Found"
 	check GET /microsoft/attempts owner=valid "HTTP/1.1 404 Not Found"
-	check GET "/google/complete?attempt=fixture" owner=valid "GMAIL_COMPLETION:provider=google&broker_attempt=fixture&pipes_returned=1"
+	attempt=$(printf "%043d" 0)
+	check GET "/google/complete?attempt=$attempt" owner=valid "Location: /oauth/result?provider=google&broker_attempt=$attempt&pipes_returned=1"
+	check GET "/google/complete?attempt=$attempt" "" "Location: /login"
+	check GET "/google/complete?attempt=fixture" owner=valid "HTTP/1.1 400 Bad Request"
+	check GET "/oauth/result?provider=google&broker_attempt=$attempt&pipes_returned=1" owner=valid OAUTH_RESULT_PAGE
 	check GET "/microsoft/complete?attempt=fixture" owner=valid "OUTLOOK_COMPLETION:microsoft_attempt=fixture"
 	check GET "/microsoft/complete?attempt=fixture" "" "Location: /login"
 	check GET /api/stack/check owner=valid "HTTP/1.1 404 Not Found"
