@@ -25,12 +25,16 @@
       "value": "DaMail"
     },
     {
-      "key": "STACK_AUTH_WORKOS_ISSUER",
-      "value": "https://panoramic-conch-67-staging.authkit.app"
+      "key": "STACK_AUTH_ISSUER",
+      "value": "https://stackhub-oauth.onrender.com"
     },
     {
       "key": "STACK_AUTH_BROKER_ORIGIN",
       "value": "https://stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "STACK_AUTH_SIGN_IN_MODE",
+      "value": "stackhub"
     },
     {
       "key": "STACK_AUTH_ROUTER_KEY",
@@ -48,7 +52,7 @@
     }
   ],
   "image": {
-    "name": "microstacks/stackhub-auth@sha256:559ef0a2b39da516ae9760a57036a037ec51704d7f6b77990350b20e2f88a927"
+    "name": "microstacks/stackhub-auth@sha256:30ecaf9932cd951f673c958f599d165333f2dd75bacc5353a12c8356f47e0700"
   },
-  "hash": "b5fa1b3881cc72dd4d9e53a19a9402ec"
+  "hash": "5d443d6cd8dc74d6c791a3cc00079cb2"
 }

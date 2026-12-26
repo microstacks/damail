@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "f1c2216e5626ddd5ca10694fa00db50e",
+  "hash": "d55198fbf179074452bcc929032c7868",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:70400c4a20cb1cfd0d59f485d403d55b06ce1f4a5b4dc09ebdc6f8a349e352e4"
+    "name": "microstacks/damail@sha256:db9b3324b3da125ac9c3c2279616ba851e51473711d700e382edd54b76296589"
   },
   "command": [
     "node"
@@ -44,10 +44,6 @@
       "value": "true"
     },
     {
-      "key": "DAMAIL_WORKOS_ISSUER",
-      "value": "https://panoramic-conch-67-staging.authkit.app"
-    },
-    {
       "key": "PUBLIC_URL",
       "value": "https://damail.microstacks.local"
     },
@@ -72,12 +68,8 @@
       "value": "1"
     },
     {
-      "key": "DAMAIL_WORKOS_PIPES_ORIGIN",
+      "key": "DAMAIL_STACKHUB_ISSUER",
       "value": "https://stackhub-oauth.onrender.com"
-    },
-    {
-      "key": "DAMAIL_GMAIL_COMPONENT_ORIGIN",
-      "value": "http://127.0.0.1:18190"
     },
     {
       "key": "DAMAIL_MICROSOFT_PIPES_ORIGIN",
@@ -86,6 +78,10 @@
     {
       "key": "DAMAIL_MICROSOFT_COMPONENT_ORIGIN",
       "value": "http://127.0.0.1:18192"
+    },
+    {
+      "key": "DAMAIL_STACKHUB_OWNED_AUTH",
+      "value": "1"
     }
   ],
   "endpoints": [
