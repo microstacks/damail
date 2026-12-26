@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "105ada647b126ab58019ac8dd1b6fb6f",
+  "hash": "7305c34bbe49474104b7083cef542957",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:d8888714e47ecee862762d1c70fe305597d54a0313eaec50512fc44ae95b579d"
+    "name": "microstacks/damail@sha256:ae76e4b9f4c8783bcfe6df604a67290367188cd2bef14cdb8d98c2885e097f9d"
   },
   "command": [
     "node"
