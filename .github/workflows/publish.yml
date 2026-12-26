@@ -25,7 +25,7 @@ concurrency:
 env:
   IMAGE: microstacks/damail
   UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
-  AUTH_REV: b9a8126c9e8ccc9132479f82b8123bbc9ae74e9e
+  AUTH_REV: a8334dae99dae80c8514a9dc17c9f75c1d5ece27
   GOOGLE_REV: 95e3a8007f74457a97083198fcb31a596f07bb55
 
 jobs:
@@ -64,6 +64,7 @@ jobs:
           git -C "$source" apply "$PWD/shared-auth.patch"
           git -C "$source" apply "$PWD/microsoft-auth.patch"
           git -C "$source" apply "$PWD/generic-mail.patch"
+          git -C "$source" apply "$PWD/owned-sign-in.patch"
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
@@ -237,16 +238,13 @@ jobs:
           PINNED_IMAGE: ${{ needs.publish.outputs.image }}
           AUTH_IMAGE: ${{ needs.shared-auth-image.outputs.image }}
           GOOGLE_IMAGE: ${{ needs.shared-google.outputs.image }}
-          PIPES_ORIGIN: ${{ vars.DAMAIL_WORKOS_PIPES_ORIGIN || 'https://stackhub-oauth.onrender.com' }}
+          STACKHUB_ORIGIN: ${{ vars.DAMAIL_STACKHUB_ORIGIN || 'https://stackhub-oauth.onrender.com' }}
         run: |
-          origin=${PIPES_ORIGIN%/}
+          origin=${STACKHUB_ORIGIN%/}
           [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]]
-          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/workos/local/health" |
-            jq -e '.ok == true and .damail == true'
-          for profile in gmail-imap microsoft; do
-            curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/mail/$profile/health" |
-              jq -e --arg profile "$profile" '.ok == true and .https_handoff == true and .profile == $profile'
-          done
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/stack/local/health" | jq -e '.ok'
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/mail/microsoft/health" |
+            jq -e '.ok == true and .provider == "microsoft-entra"'
           docker buildx imagetools inspect --raw "$AUTH_IMAGE" |
             jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           python3 prepare_shared_auth.py --image "$PINNED_IMAGE" --auth-image "$AUTH_IMAGE" --google-image "$GOOGLE_IMAGE" \

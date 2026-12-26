@@ -1,0 +1,100 @@
+diff --git a/server/src/api/stackhub.ts b/server/src/api/stackhub.ts
+--- a/server/src/api/stackhub.ts
++++ b/server/src/api/stackhub.ts
+@@ -11,11 +11,11 @@
+ export const stackhubGatewayEnabled = process.env.DAMAIL_STACKHUB_AUTH === '1';
+ const authOrigin = 'http://127.0.0.1:18191';
+ const routerKey = process.env.DAMAIL_STACKHUB_ROUTER_KEY;
+-const issuer = process.env.DAMAIL_WORKOS_ISSUER;
++const issuer = process.env.DAMAIL_STACKHUB_ISSUER || process.env.DAMAIL_WORKOS_ISSUER;
+ if (stackhubGatewayEnabled && (!routerKey || !/^[A-Za-z0-9_-]{43,128}$/.test(routerKey) ||
+     !issuer || new URL(issuer).origin !== issuer || !issuer.startsWith('https:') ||
+     config.publicUrl !== 'https://damail.microstacks.local' || !config.cookieSecure)) {
+-  throw new Error('DaMail gateway requires its HTTPS local origin, secure cookies, WorkOS issuer, and private router key.');
++  throw new Error('DaMail gateway requires its HTTPS local origin, secure cookies, sign-in issuer, and private router key.');
+ }
+ const identity = z.object({
+   issuer: z.url(),
+@@ -127,7 +127,7 @@
+     const binding = await issueSession(c, owner);
+     if (!binding) return c.text('DaMail could not start the session.', 409);
+     rememberWorkosMailProof(binding, verified.proof);
+-    audit(`user:${owner.id}`, 'auth.workos_login');
++    audit(`user:${owner.id}`, 'auth.stackhub_login');
+     return c.redirect('/', 303);
+   })
+   .post('/logout', async (c) => {
+diff --git a/server/src/api/workos-device.ts b/server/src/api/workos-device.ts
+--- a/server/src/api/workos-device.ts
++++ b/server/src/api/workos-device.ts
+@@ -205,6 +205,25 @@
+ export async function acceptGatewayOwner(identity: { issuer: string; subject: string; email: string }) {
+   const { issuer, subject, email } = identity;
+   const owner = await readOwner();
++  const migration = process.env.DAMAIL_STACKHUB_OWNER_MIGRATION;
++  if (owner && migration && process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1') {
++    const binding = z.string().regex(/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?#user_[A-Za-z0-9]{1,128}$/);
++    const { from, to } = z.object({ from: binding, to: binding }).strict().parse(JSON.parse(migration));
++    if (from === to) throw new Error('The previous and replacement StackHub identities must be different.');
++    if (`${issuer}#${subject}` === to && `${owner.issuer}#${owner.subject}` === from) {
++      return db.transaction(async (tx) => {
++        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('damail:setup'))`);
++        const [row] = await tx.select().from(settings).where(eq(settings.key, ownerKey)).for('update');
++        const existing = row && ownerSchema.parse(row.value);
++        if (!existing || existing.userId !== owner.userId || `${existing.issuer}#${existing.subject}` !== from) return null;
++        const [user] = await tx.update(users).set({ sessionEpoch: sql`${users.sessionEpoch} + 1` })
++          .where(eq(users.id, owner.userId)).returning();
++        if (!user) return null;
++        await tx.update(settings).set({ value: { userId: owner.userId, issuer, subject } }).where(eq(settings.key, ownerKey));
++        return user;
++      });
++    }
++  }
+   if (owner) return acceptOwner({ kind: 'sign-in' }, issuer, subject, email);
+   if (await db.$count(users)) return null;
+   return acceptOwner({ kind: 'create', locale: 'en' }, issuer, subject, email);
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -83,6 +83,9 @@
+   })
+   .post('/google/start', requireSession(), async (c) => {
+     c.header('Cache-Control', 'no-store');
++    if (process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1') {
++      return c.json({ error: 'New Gmail connections are not available in this Outlook preview.' }, 503);
++    }
+     if (!googlePipesTarget) return c.json({});
+     if (process.env.DAMAIL_GENERIC_MAIL === '1' && c.req.header('origin') !== config.publicUrl) {
+       return c.json({ error: 'Forbidden' }, 403);
+@@ -102,6 +105,9 @@
+   .get('/:provider/start', requireSession(), async (c) => {
+     const p = providerOf(c);
+     if (!p) return c.notFound();
++    if (p === 'google' && process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1') {
++      return c.redirect(back(p, { oauth_error: 'New Gmail connections are not available in this Outlook preview.' }), 303);
++    }
+     const accountId = Number(c.req.query('account')) || undefined;
+     try {
+       if (p === 'microsoft' && microsoftBrokerOrigin) {
+diff --git a/server/test/stackhub-gateway.test.ts b/server/test/stackhub-gateway.test.ts
+--- a/server/test/stackhub-gateway.test.ts
++++ b/server/test/stackhub-gateway.test.ts
+@@ -167,4 +167,18 @@
+   assert.equal((await reused.json() as { user: unknown }).user, null);
+   assert.equal((await googleBrokerToken({ grant_type: 'refresh_token', refresh_token: refreshHandle })).access_token, 'fixture-google-token');
+   assert.equal(refreshes, 1);
++
++  const { readOwner, acceptGatewayOwner } = await import('../src/api/workos-device.js');
++  const original = (await readOwner())!;
++  const next = { issuer: 'https://stackhub.example.test', subject: 'user_native', email: 'different@example.test' };
++  assert.equal(await acceptGatewayOwner(next), null);
++  process.env.DAMAIL_STACKHUB_OWNED_AUTH = '1';
++  process.env.DAMAIL_STACKHUB_OWNER_MIGRATION = JSON.stringify({
++    from: `${original.issuer}#${original.subject}`,
++    to: `${next.issuer}#${next.subject}`,
++  });
++  assert.equal(await acceptGatewayOwner({ ...next, subject: 'user_not_approved' }), null);
++  assert.equal((await acceptGatewayOwner(next))?.id, original.userId);
++  assert.deepEqual(await readOwner(), { userId: original.userId, issuer: next.issuer, subject: next.subject });
++  assert.equal((await acceptGatewayOwner(next))?.id, original.userId, 'repeated sign-in does not create another owner');
+ });

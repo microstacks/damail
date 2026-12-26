@@ -57,6 +57,13 @@ class SharedAuth(unittest.TestCase):
             app_env = {value["key"]: value["value"] for value in load(stack / ".block")["env"]}
             self.assertIn("127.0.0.1:18192", app_env["com.microstacks.require.endpoint"].split(","))
             self.assertEqual(app_env["DAMAIL_GENERIC_MAIL"], "1")
+            self.assertEqual(app_env["DAMAIL_STACKHUB_OWNED_AUTH"], "1")
+            self.assertEqual(app_env["DAMAIL_STACKHUB_ISSUER"], "https://stackhub-oauth.onrender.com")
+            self.assertNotIn("DAMAIL_WORKOS_ISSUER", app_env)
+            self.assertNotIn("DAMAIL_WORKOS_PIPES_ORIGIN", app_env)
+            auth_env = {value["key"]: value["value"] for value in load(stack / "stack-auth/.block")["env"]}
+            self.assertEqual(auth_env["STACK_AUTH_ISSUER"], app_env["DAMAIL_STACKHUB_ISSUER"])
+            self.assertEqual(auth_env["STACK_AUTH_SIGN_IN_MODE"], "stackhub")
 
     def test_pinned_gateway_uses_installer_tls(self):
         env = {item["key"]: item["value"] for item in load(ROOT / ".stack")["env"]}

@@ -1,7 +1,7 @@
 # DaMail
 
-A loopback-only email assistant: DaMail and PostgreSQL with pgvector. Gmail
-and Outlook connect directly to their providers. For inference, connect a
+A loopback-only email assistant: DaMail and PostgreSQL with pgvector. Mail
+traffic goes directly to the mailbox provider. For inference, connect a
 ChatGPT plan from DaMail, or add an existing OpenAI-compatible endpoint.
 
 ```text
@@ -38,11 +38,10 @@ curl -fsS https://damail.microstacks.local/healthz
 
 ## Sign in with StackHub
 
-The [HTTPS gateway](docs/shared-auth.md) protects DaMail with browser-based
-StackHub sign-in. It is separate from **Connect Gmail**, Outlook, and the
-ChatGPT plan. If an existing password-only deployment has not linked its
-owner's StackHub identity, link it in the device-sign-in deployment before
-switching to the default HTTPS stack.
+The HTTPS gateway protects DaMail with browser-based StackHub sign-in.
+Signing in and connecting Outlook are separate consent flows. For an
+existing volume tied to the previous sign-in provider, follow the
+[StackHub setup and owner rebind guide](https://github.com/Stackhub-cloud/StackHub/blob/oauth/docs/direct-outlook.md).
 
 ## Connect ChatGPT
 
@@ -62,8 +61,9 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
 
 ## Connect Gmail
 
-For a StackHub deployment, [Gmail through WorkOS Pipes](docs/workos-pipes-gmail.md)
-keeps Google's client secret out of DaMail. It is separate from StackHub sign-in.
+The StackHub-owned Outlook preview does not connect Gmail. The legacy
+[WorkOS Pipes deployment](docs/workos-pipes-gmail.md) and standalone
+instructions below are separate.
 
 Go to **Settings → Mail accounts → Add account → OAuth2**, choose Google,
 and approve access in the browser. Google consent, test-user restrictions,
@@ -106,10 +106,12 @@ available; live mail for broker-linked accounts can pause when tokens expire.
 
 ## Connect Outlook
 
-The default HTTPS deployment uses [Microsoft through WorkOS Pipes](docs/workos-microsoft-pipes.md).
-Choose **Microsoft** under **Mail accounts → Add account → OAuth2**. No
-client ID or secret needs to be entered in DaMail. The standalone Outlook
-OAuth setup below is for deployments without the Microsoft mount.
+The default HTTPS deployment uses StackHub to exchange and refresh Outlook
+tokens directly with Microsoft. Choose **Microsoft** under **Mail accounts →
+Add account → OAuth2**. No client ID or secret needs to be entered in DaMail.
+Reconnect an Outlook mailbox previously granted through WorkOS. The
+standalone Outlook OAuth setup below is for deployments without the
+Microsoft mount.
 
 1. In [Microsoft Entra](https://entra.microsoft.com/), open **App registrations
    → New registration**. For DaMail's default `common` sign-in endpoint, choose

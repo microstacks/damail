@@ -50,6 +50,7 @@ def main():
     for arg in ("image", "auth-image", "google-image"):
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--pipes-origin", default="https://stackhub-oauth.onrender.com")
+    parser.add_argument("--sign-in-mode", choices=("stackhub", "workos"), default="stackhub")
     parser.add_argument("--output", type=Path, required=True)
     options = parser.parse_args()
     if not all(IMAGE.fullmatch(image) for image in (options.image, options.auth_image, options.google_image)):
@@ -60,16 +61,23 @@ def main():
     out = options.output
 
     root = load(ROOT / ".block")
-    issuer = next(item["value"] for item in root["env"] if item["key"] == "DAMAIL_WORKOS_ISSUER")
-    root["env"] = [item for item in root["env"] if item["key"] != "DAMAIL_WORKOS_CLIENT_ID"]
+    owned = options.sign_in_mode == "stackhub"
+    issuer = options.pipes_origin if owned else next(item["value"] for item in root["env"] if item["key"] == "DAMAIL_WORKOS_ISSUER")
+    stale = {"DAMAIL_WORKOS_CLIENT_ID", "DAMAIL_STACKHUB_ISSUER", "DAMAIL_STACKHUB_OWNED_AUTH"}
+    if owned:
+        stale.update({"DAMAIL_WORKOS_ISSUER", "DAMAIL_WORKOS_PIPES_ORIGIN", "DAMAIL_GMAIL_COMPONENT_ORIGIN"})
+    root["env"] = [item for item in root["env"] if item["key"] not in stale]
     with_image(root, options.image)
     key = "secret://127.0.0.1:7373/stackhub-router-key"
     with_env(root, PUBLIC_URL=PUBLIC, COOKIE_SECURE="true", DAMAIL_BROWSER_ORIGIN=PUBLIC,
              DAMAIL_STACKHUB_AUTH="1", DAMAIL_STACKHUB_ROUTER_KEY=key, DAMAIL_GENERIC_MAIL="1",
-             DAMAIL_WORKOS_PIPES_ORIGIN=options.pipes_origin,
-             DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190",
+             DAMAIL_STACKHUB_ISSUER=issuer,
              DAMAIL_MICROSOFT_PIPES_ORIGIN=options.pipes_origin,
              DAMAIL_MICROSOFT_COMPONENT_ORIGIN="http://127.0.0.1:18192")
+    if owned:
+        with_env(root, DAMAIL_STACKHUB_OWNED_AUTH="1")
+    else:
+        with_env(root, DAMAIL_WORKOS_PIPES_ORIGIN=options.pipes_origin, DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190")
     for item in root["env"]:
         if item["key"] == "com.microstacks.require.endpoint":
             item["value"] = ",".join(dict.fromkeys(item["value"].split(",") +
@@ -78,7 +86,8 @@ def main():
 
     auth = dependency("/stack-auth", options.auth_image, 8788, 18191, ["node"], ["/app/main.mjs"])
     with_env(auth, STACK_AUTH_PUBLIC_ORIGIN=PUBLIC, STACK_AUTH_APP_NAME="DaMail",
-             STACK_AUTH_WORKOS_ISSUER=issuer, STACK_AUTH_BROKER_ORIGIN=options.pipes_origin,
+             STACK_AUTH_ISSUER=issuer, STACK_AUTH_BROKER_ORIGIN=options.pipes_origin,
+             STACK_AUTH_SIGN_IN_MODE=options.sign_in_mode,
              STACK_AUTH_ROUTER_KEY=key)
     write(out / "stack-auth" / ".block", auth)
     secret_link = load(ROOT / "database" / "credentials" / ".block")
