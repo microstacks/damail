@@ -34,7 +34,7 @@
     }
   ],
   "image": {
-    "name": "microstacks/google-authorization@sha256:d465b105cb7f9e300ea7cb4f433d009e7364a437c3f50d7ac06bd676742183a6"
+    "name": "microstacks/google-authorization@sha256:3b40b152c7179ea40564f91d28dd7a6cf5611b2c429f6dbc3b3168f1a356640c"
   },
-  "hash": "c77b8032ba6d3a6e0a24db721b53d344"
+  "hash": "90539f936364c8284658930751367504"
 }

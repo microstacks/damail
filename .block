@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "ef229cbf75e9d744ead2ff28430f15bd",
+  "hash": "7f14c54d73bce1b424a6021a922aeecc",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:03d491864d21a166da34a7fc880d6ab5ac6f818050ce6efd4ade8b545cc9b6d2"
+    "name": "microstacks/damail@sha256:68cf6c57b1e36c5efb0704b048e8a313e460ea4a75aba29de0c8001467e37095"
   },
   "command": [
     "node"
@@ -21,7 +21,7 @@
     },
     {
       "key": "com.microstacks.require.endpoint",
-      "value": "127.0.0.1:5432,127.0.0.1:18190,127.0.0.1:18191"
+      "value": "127.0.0.1:5432,127.0.0.1:18190,127.0.0.1:18191,127.0.0.1:18192"
     },
     {
       "key": "DATABASE_URL",
@@ -74,6 +74,14 @@
     {
       "key": "DAMAIL_GMAIL_COMPONENT_ORIGIN",
       "value": "http://127.0.0.1:18190"
+    },
+    {
+      "key": "DAMAIL_MICROSOFT_PIPES_ORIGIN",
+      "value": "https://stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "DAMAIL_MICROSOFT_COMPONENT_ORIGIN",
+      "value": "http://127.0.0.1:18192"
     }
   ],
   "endpoints": [
