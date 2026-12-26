@@ -21,6 +21,10 @@
     {
       "key": "GOOGLE_AUTHORIZATION_PRODUCT",
       "value": "damail"
+    },
+    {
+      "key": "GOOGLE_AUTHORIZATION_PROFILE",
+      "value": "gmail-imap"
     }
   ],
   "health": {
@@ -34,7 +38,7 @@
     }
   ],
   "image": {
-    "name": "microstacks/google-authorization@sha256:da5e7f5f5f7780b04c0d672c86f7ee1b80fab3f7248a1adaf192823fb2c9bb54"
+    "name": "microstacks/google-authorization@sha256:064f4a5d6052ed4ef013663dc66f37b097f4abc86601f156bb9f3ef5b254b38b"
   },
-  "hash": "8a281efd9d38e3f01ba548bc96045af9"
+  "hash": "83f591b9ca8dd4588ea81222188d7cab"
 }

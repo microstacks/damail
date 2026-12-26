@@ -48,7 +48,7 @@
     }
   ],
   "image": {
-    "name": "microstacks/stackhub-auth@sha256:53d41538ad55845b7eac29984bc1145dab01e6269e5179dd94bbb7290106e867"
+    "name": "microstacks/stackhub-auth@sha256:559ef0a2b39da516ae9760a57036a037ec51704d7f6b77990350b20e2f88a927"
   },
-  "hash": "54b6ecc442adbca0a67815c098cdafd2"
+  "hash": "b5fa1b3881cc72dd4d9e53a19a9402ec"
 }

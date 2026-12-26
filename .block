@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "1b3075fdf000ac00e31707744344248a",
+  "hash": "f1c2216e5626ddd5ca10694fa00db50e",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:1a847a40fdaae9e6aaee3f976f37937b3e94d794d431a85533d79da4ddd05ad8"
+    "name": "microstacks/damail@sha256:70400c4a20cb1cfd0d59f485d403d55b06ce1f4a5b4dc09ebdc6f8a349e352e4"
   },
   "command": [
     "node"
@@ -66,6 +66,10 @@
     {
       "key": "DAMAIL_STACKHUB_ROUTER_KEY",
       "value": "secret://127.0.0.1:7373/stackhub-router-key"
+    },
+    {
+      "key": "DAMAIL_GENERIC_MAIL",
+      "value": "1"
     },
     {
       "key": "DAMAIL_WORKOS_PIPES_ORIGIN",
