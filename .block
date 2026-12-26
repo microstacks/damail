@@ -3,10 +3,10 @@
   "type": "component",
   "name": "damail",
   "path": "/",
-  "hash": "d55198fbf179074452bcc929032c7868",
+  "hash": "105ada647b126ab58019ac8dd1b6fb6f",
   "rank": 1,
   "image": {
-    "name": "microstacks/damail@sha256:db9b3324b3da125ac9c3c2279616ba851e51473711d700e382edd54b76296589"
+    "name": "microstacks/damail@sha256:d8888714e47ecee862762d1c70fe305597d54a0313eaec50512fc44ae95b579d"
   },
   "command": [
     "node"
@@ -82,6 +82,14 @@
     {
       "key": "DAMAIL_STACKHUB_OWNED_AUTH",
       "value": "1"
+    },
+    {
+      "key": "DAMAIL_GMAIL_STACKHUB_ORIGIN",
+      "value": "https://stackhub-oauth.onrender.com"
+    },
+    {
+      "key": "DAMAIL_GMAIL_COMPONENT_ORIGIN",
+      "value": "http://127.0.0.1:18190"
     }
   ],
   "endpoints": [
