@@ -7,23 +7,20 @@ you explicitly reauthorize them.
 
 ## WorkOS and Microsoft Entra (one-time setup)
 
-1. Open **Pipes → Connect provider → Add a custom provider → OAuth** in the
-   same WorkOS environment used for DaMail's Gmail connection.
-2. Enter **DaMail Outlook** as the name and `damail-outlook` as the slug.
-   Set the authorization URL to
-   `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` and the
-   token URL to `https://login.microsoftonline.com/common/oauth2/v2.0/token`.
-   Leave the separate refresh URL blank. Use PKCE (S256), client
-   authentication in the request body, and a form-encoded token body.
-3. In **Microsoft Entra → App registrations**, create a **Web** app. For both
-   personal and work accounts, choose **Accounts in any organizational
-   directory and personal Microsoft accounts**. Paste the **provider redirect
-   URI shown by WorkOS**, unchanged, into the Web redirect list.
-4. Add Microsoft Graph **Delegated** permissions `User.Read`, `Mail.ReadWrite`,
-   and `Mail.Send`. In WorkOS, set those scopes plus `offline_access`,
-   `openid`, `profile`, and `email`, separated by spaces. Enable consent
-   according to your Microsoft tenant's policy. Add the Entra client ID and
-   secret to the WorkOS provider only.
+1. In the same environment used for DaMail's Gmail connection, open
+   **Pipes → Connect provider → Microsoft**. Choose the generic provider
+   with slug `microsoft`, not Microsoft Outlook or an AuthKit sign-in method.
+2. Configure delegated Microsoft Graph scopes `User.Read`, `Mail.ReadWrite`,
+   and `Mail.Send`, with `offline_access` for refresh. The broker accepts
+   `openid`, `profile`, and `email` if the provider also requests them.
+   Do not add Calendar or Contacts scopes. Check the scope list in WorkOS
+   before connecting a mailbox; a login-only provider configuration is not enough.
+3. If WorkOS requires custom credentials for the scopes you need, use them
+   on this built-in provider; do not create a custom provider. In Entra,
+   configure a **Web** app with the **provider redirect URI shown by WorkOS**,
+   and add the three delegated Graph permissions. To support both personal
+   and work accounts, select the corresponding multitenant and personal
+   account type. Store the client secret in WorkOS only.
 
 StackHub passes `https://stackhub-oauth.onrender.com/api/microsoft/callback`
 as the Pipes **return destination**. This is different from the WorkOS
@@ -35,7 +32,7 @@ checks the granted scopes.
 Set this environment variable on the StackHub OAuth backend (as one line):
 
 ```text
-STACKHUB_MICROSOFT_APPS={"damail":{"origin":"https://damail.microstacks.local","provider":"damail-outlook","returnPath":"/api/oauth/microsoft/complete","scopes":["Mail.ReadWrite","Mail.Send","User.Read"]}}
+STACKHUB_MICROSOFT_APPS={"damail":{"origin":"https://damail.microstacks.local","provider":"microsoft","returnPath":"/api/oauth/microsoft/complete","scopes":["Mail.ReadWrite","Mail.Send","User.Read"]}}
 ```
 
 Deploy StackHub with the Microsoft migration on the OAuth branch. Keep
@@ -68,6 +65,6 @@ without reconnecting, leave the account connected until the access token
 expires, then run a sync again. Existing Gmail accounts should continue
 syncing without reauthorization.
 
-References: [WorkOS custom providers](https://workos.com/docs/pipes/custom-providers),
+References: [WorkOS provider catalog](https://workos.com/docs/pipes/providers),
 [Microsoft authorization code flow](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-auth-code-flow),
 and [Graph delegated permissions](https://learn.microsoft.com/graph/permissions-reference).

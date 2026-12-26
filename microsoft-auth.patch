@@ -539,3 +539,76 @@ index 63f305c..8e0e3af 100644
    } catch (error) {
      const params = new URLSearchParams({ provider, oauth_error: error instanceof Error ? error.message : t.common.requestFailed(503) });
      popup.location.replace(`/oauth/result?${params}`);
+diff --git a/web/src/pages/settings/AccountForm.tsx b/web/src/pages/settings/AccountForm.tsx
+index cee194c..afc429f 100644
+--- a/web/src/pages/settings/AccountForm.tsx
++++ b/web/src/pages/settings/AccountForm.tsx
+@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
+ import { useNavigate } from 'react-router';
+ import { ProxyField } from '../../components/ProxyField';
+ import { SenderAvatar } from '../../components/SenderAvatar';
++import { defaultAccountConnectionMode } from '../../lib/accountConnectionMode';
+ import { providerIconDomain } from '../../lib/format';
+ import { tip } from '../../lib/form';
+ import { api, type Account, type OAuthProvider, type Provider, type SendAlias } from '../../api';
+@@ -40,5 +41,3 @@ const POLL_OPTIONS = [60, 120, 300, 600, 900, 1800, 3600];
+-type Mode = 'direct' | 'oauth';
+-
+ // 放在「高级设置」里的字段：校验没通过时自动展开，免得错误提示藏在折叠里
+ const ADVANCED_FIELDS = ['username', 'imapHost', 'imapPort', 'smtpHost', 'smtpPort', 'syncSinceDays', 'pollIntervalSec'];
+ const hitsAdvanced = (err: unknown) =>
+@@ -184,7 +183,7 @@ export function AccountForm({
+   const isMobile = useIsMobile();
+   const navigate = useNavigate();
+   const [form] = Form.useForm<Values>();
+-  const [mode, setMode] = useState<Mode>('direct');
++  const [mode, setMode] = useState(defaultAccountConnectionMode);
+   const [advanced, setAdvanced] = useState(false);
+   const [testing, setTesting] = useState(false);
+   const [saving, setSaving] = useState(false);
+@@ -206,7 +205,7 @@ export function AccountForm({
+   useEffect(() => {
+     if (!open) return;
+     setResult(null);
+-    setMode('direct');
++    setMode(defaultAccountConnectionMode());
+     setAdvanced(showHistory);
+     autoFilled.current = '';
+     form.resetFields();
+diff --git a/web/src/lib/accountConnectionMode.ts b/web/src/lib/accountConnectionMode.ts
+new file mode 100644
+index 0000000..96120e0
+--- /dev/null
++++ b/web/src/lib/accountConnectionMode.ts
+@@ -0,0 +1,10 @@
++const chinaTimeZones = new Set([
++  'Asia/Shanghai', 'Asia/Chongqing', 'Asia/Chungking', 'Asia/Harbin',
++  'Asia/Urumqi', 'Asia/Kashgar', 'PRC',
++]);
++
++export function defaultAccountConnectionMode(
++  timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
++): 'direct' | 'oauth' {
++  return chinaTimeZones.has(timeZone) ? 'direct' : 'oauth';
++}
+diff --git a/web/test/account-connection-mode.test.ts b/web/test/account-connection-mode.test.ts
+new file mode 100644
+index 0000000..7d0b9cc
+--- /dev/null
++++ b/web/test/account-connection-mode.test.ts
+@@ -0,0 +1,15 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { defaultAccountConnectionMode } from '../src/lib/accountConnectionMode.ts';
++
++test('Add Account defaults to Direct for mainland China time zones', () => {
++  for (const zone of ['Asia/Shanghai', 'Asia/Urumqi', 'Asia/Chongqing', 'PRC']) {
++    assert.equal(defaultAccountConnectionMode(zone), 'direct');
++  }
++});
++
++test('Add Account defaults to OAuth2 in the US and elsewhere', () => {
++  for (const zone of ['America/Los_Angeles', 'America/New_York', 'Asia/Singapore', 'UTC', '']) {
++    assert.equal(defaultAccountConnectionMode(zone), 'oauth');
++  }
++});
