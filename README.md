@@ -61,9 +61,11 @@ or Ollama endpoint instead, configure it under **Models → Add channel**.
 
 ## Connect Gmail
 
-The StackHub-owned Outlook preview does not connect Gmail. The legacy
-[WorkOS Pipes deployment](docs/workos-pipes-gmail.md) and standalone
-instructions below are separate.
+The default HTTPS stack uses StackHub to exchange and refresh Gmail tokens
+directly with Google. Mail travels between DaMail and Gmail over IMAP and SMTP.
+See the [StackHub Gmail setup guide](https://github.com/Stackhub-cloud/StackHub/blob/oauth/docs/direct-gmail.md).
+The legacy [WorkOS Pipes deployment](docs/workos-pipes-gmail.md) and
+standalone instructions below are separate.
 
 Go to **Settings → Mail accounts → Add account → OAuth2**, choose Google,
 and approve access in the browser. Google consent, test-user restrictions,

@@ -1,0 +1,151 @@
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+index 85ef9d2f2a4c429c297ffd695d7a999c0f835e44..b2e620a7ac8ce987dc5f1d2d03fe7467eb3dfdb5 100644
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -83,8 +83,8 @@ export const oauthRoutes = new Hono<AppEnv>()
+   })
+   .post('/google/start', requireSession(), async (c) => {
+     c.header('Cache-Control', 'no-store');
+-    if (process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1') {
+-      return c.json({ error: 'New Gmail connections are not available in this Outlook preview.' }, 503);
++    if (process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1' && !googlePipesTarget) {
++      return c.json({ error: 'The Gmail connection service is not configured.' }, 503);
+     }
+     if (!googlePipesTarget) return c.json({});
+     if (process.env.DAMAIL_GENERIC_MAIL === '1' && c.req.header('origin') !== config.publicUrl) {
+@@ -105,8 +105,8 @@ export const oauthRoutes = new Hono<AppEnv>()
+   .get('/:provider/start', requireSession(), async (c) => {
+     const p = providerOf(c);
+     if (!p) return c.notFound();
+-    if (p === 'google' && process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1') {
+-      return c.redirect(back(p, { oauth_error: 'New Gmail connections are not available in this Outlook preview.' }), 303);
++    if (p === 'google' && process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1' && !googlePipesTarget) {
++      return c.redirect(back(p, { oauth_error: 'The Gmail connection service is not configured.' }), 303);
+     }
+     const accountId = Number(c.req.query('account')) || undefined;
+     try {
+diff --git a/server/src/services/google-broker.ts b/server/src/services/google-broker.ts
+index fa563993946c1cdc1ae51a44ccd5d1f537080b28..3b1f347156c6096857371f1eee805b6087985902 100644
+--- a/server/src/services/google-broker.ts
++++ b/server/src/services/google-broker.ts
+@@ -17,8 +17,9 @@ function httpsOrigin(key: string) {
+ }
+ 
+ const legacyOrigin = httpsOrigin('DAMAIL_GOOGLE_BROKER_URL');
+-const pipesOrigin = httpsOrigin('DAMAIL_WORKOS_PIPES_ORIGIN');
+-if (pipesOrigin && (!process.env.DAMAIL_WORKOS_ISSUER ||
++const owned = process.env.DAMAIL_STACKHUB_OWNED_AUTH === '1';
++const pipesOrigin = httpsOrigin(owned ? 'DAMAIL_GMAIL_STACKHUB_ORIGIN' : 'DAMAIL_WORKOS_PIPES_ORIGIN');
++if (!owned && pipesOrigin && (!process.env.DAMAIL_WORKOS_ISSUER ||
+     (process.env.DAMAIL_STACKHUB_AUTH !== '1' && !process.env.DAMAIL_WORKOS_CLIENT_ID))) {
+   throw new Error('DaMail Gmail Pipes requires StackHub sign-in.');
+ }
+@@ -26,7 +27,11 @@ export const googlePipesTarget = pipesOrigin && `${pipesOrigin}/api/damail/gmail
+ export const googleBrokerOrigin = googlePipesTarget || legacyOrigin;
+ const component = process.env.DAMAIL_GMAIL_COMPONENT_ORIGIN;
+ if (component && (component !== 'http://127.0.0.1:18190' || !googlePipesTarget)) {
+-  throw new Error('The mounted DaMail Google authorization component requires a fixed loopback address and WorkOS Pipes.');
++  throw new Error('The mounted DaMail Google authorization component requires a fixed loopback address and a Gmail broker.');
++}
++if (owned && pipesOrigin && (!component || process.env.DAMAIL_GENERIC_MAIL !== '1' ||
++    httpsOrigin('DAMAIL_STACKHUB_ISSUER') !== pipesOrigin || process.env.DAMAIL_STACKHUB_AUTH !== '1')) {
++  throw new Error('DaMail Gmail requires the private Google mount and the same StackHub sign-in origin.');
+ }
+ 
+ const installation = (target: string) => createHmac('sha256', config.masterKey)
+diff --git a/server/test/stackhub-gateway.test.ts b/server/test/stackhub-gateway.test.ts
+index 136d3d941e3e1bb71383b7649adbaee55033cdf3..82b780db4391e6469ae817a45753ccebd809413e 100644
+--- a/server/test/stackhub-gateway.test.ts
++++ b/server/test/stackhub-gateway.test.ts
+@@ -1,14 +1,14 @@
+ import assert from 'node:assert/strict';
+-import { randomBytes } from 'node:crypto';
++import { createHash, randomBytes } from 'node:crypto';
+ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { test } from 'node:test';
+ import pg from 'pg';
+ 
+-test('the shared gateway owns sign-in and logout, and Gmail tokens use the private mount', async t => {
++test('the shared gateway uses a private mount for Gmail consent and refresh', async t => {
+   const base = 'https://damail.microstacks.local';
+-  const issuer = 'https://stackhub-test.authkit.app';
++  const issuer = 'https://stackhub-staging.example.test';
+   const gateway = '__Host-stackhub_session=' + 'g'.repeat(43);
+   const key = 'r'.repeat(43);
+   const dbUrl = new URL(process.env.TEST_DATABASE_URL || 'postgres://damail:damail@127.0.0.1:55434/damail_test');
+@@ -45,8 +45,8 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+   Object.assign(process.env, {
+     DATABASE_URL: dbUrl.href, DATA_DIR: dataDir, WEB_DIST: webDist, MASTER_KEY: randomBytes(32).toString('hex'),
+     PUBLIC_URL: base, COOKIE_SECURE: 'true', DAMAIL_STACKHUB_AUTH: '1', DAMAIL_STACKHUB_ROUTER_KEY: key,
+-    DAMAIL_WORKOS_ISSUER: issuer,
+-    DAMAIL_WORKOS_PIPES_ORIGIN: 'https://stackhub.example.test',
++    DAMAIL_STACKHUB_ISSUER: issuer, DAMAIL_STACKHUB_OWNED_AUTH: '1', DAMAIL_GENERIC_MAIL: '1',
++    DAMAIL_GMAIL_STACKHUB_ORIGIN: issuer,
+     DAMAIL_GMAIL_COMPONENT_ORIGIN: 'http://127.0.0.1:18190',
+   });
+ 
+@@ -55,6 +55,7 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+   let browserRedirect = '/';
+   let signInStarts = 0;
+   let refreshes = 0;
++  let mailboxOwner: string | null = null;
+   const refreshHandle = 'pipes_' + 'h'.repeat(43);
+   t.mock.method(globalThis, 'fetch', async (address: string | URL, init: RequestInit) => {
+     const url = new URL(address);
+@@ -67,6 +68,18 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+         'Set-Cookie': 'unexpected=1',
+       } });
+     }
++    if (url.href === 'http://127.0.0.1:18190/google/attempts') {
++      const credential = headers.get('authorization')?.slice('Bearer '.length) ?? '';
++      assert.match(credential, /^[A-Za-z0-9_-]{43}$/);
++      assert.equal(createHash('sha256').update(credential).digest('hex'), mailboxOwner);
++      const body = JSON.parse(String(init.body));
++      assert.equal(body.proof, 'fixture-mail-proof');
++      assert.equal(body.browser_handoff, true);
++      assert(!('workos_access_token' in body));
++      assert.deepEqual(body.scopes, ['openid', 'email', 'profile', 'https://mail.google.com/']);
++      const id = 'b'.repeat(43);
++      return Response.json({ id, handoff: 'c'.repeat(43), authorization: issuer + '/api/mail/gmail-imap/handoff/' + id });
++    }
+     if (url.href === 'http://127.0.0.1:18190/google/token') {
+       assert.match(headers.get('authorization') || '', /^Bearer [A-Za-z0-9_-]{43}$/);
+       const form = new URLSearchParams(init.body as URLSearchParams);
+@@ -103,6 +116,12 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+       } });
+     }
+     assert.equal(headers.get('authorization'), 'Bearer ' + key);
++    if (url.search === '?proof=mail') {
++      assert.equal(headers.get('x-stackhub-mail-profile'), 'gmail-imap');
++      mailboxOwner = headers.get('x-stackhub-mail-owner');
++      assert.match(mailboxOwner || '', /^[a-f0-9]{64}$/);
++      return Response.json({ issuer, subject, email: 'same@example.test', proof: 'fixture-mail-proof' });
++    }
+     return signedOut ? Response.json({}, { status: 401 }) : Response.json({ issuer, subject, email: 'same@example.test',
+       ...(url.search === '?proof=1' && { proof: 'fixture-proof' }) });
+   });
+@@ -148,6 +167,14 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+   const session = bridge.headers.getSetCookie()[0]!.split(';')[0]!;
+   assert.match(session, /^dm_session=/);
+   assert.equal((await request('/check', gateway + '; ' + session)).status, 204);
++  const started = await app.request(base + '/api/oauth/google/start', { method: 'POST',
++    headers: { cookie: gateway + '; ' + session, origin: base, 'x-damail': '1' } });
++  assert.equal(started.status, 200);
++  const { launch } = await started.json() as { launch: string };
++  const consent = await app.request(base + '/api/oauth/google/start?via=stack&launch=' + launch,
++    { headers: { cookie: gateway + '; ' + session } });
++  assert.equal(consent.status, 200);
++  assert.match(await consent.text(), new RegExp('/api/mail/gmail-imap/handoff/' + 'b'.repeat(43)));
+   subject = 'user_other';
+   const differentAccount = await browser('/api/stack/bridge');
+   assert.equal(differentAccount.status, 403, 'matching email does not acquire the existing owner');
+@@ -172,7 +199,6 @@ test('the shared gateway owns sign-in and logout, and Gmail tokens use the priva
+   const original = (await readOwner())!;
+   const next = { issuer: 'https://stackhub.example.test', subject: 'user_native', email: 'different@example.test' };
+   assert.equal(await acceptGatewayOwner(next), null);
+-  process.env.DAMAIL_STACKHUB_OWNED_AUTH = '1';
+   process.env.DAMAIL_STACKHUB_OWNER_MIGRATION = JSON.stringify({
+     from: `${original.issuer}#${original.subject}`,
+     to: `${next.issuer}#${next.subject}`,

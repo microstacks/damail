@@ -63,7 +63,7 @@ def main():
     root = load(ROOT / ".block")
     owned = options.sign_in_mode == "stackhub"
     issuer = options.pipes_origin if owned else next(item["value"] for item in root["env"] if item["key"] == "DAMAIL_WORKOS_ISSUER")
-    stale = {"DAMAIL_WORKOS_CLIENT_ID", "DAMAIL_STACKHUB_ISSUER", "DAMAIL_STACKHUB_OWNED_AUTH"}
+    stale = {"DAMAIL_WORKOS_CLIENT_ID", "DAMAIL_STACKHUB_ISSUER", "DAMAIL_STACKHUB_OWNED_AUTH", "DAMAIL_GMAIL_STACKHUB_ORIGIN"}
     if owned:
         stale.update({"DAMAIL_WORKOS_ISSUER", "DAMAIL_WORKOS_PIPES_ORIGIN", "DAMAIL_GMAIL_COMPONENT_ORIGIN"})
     root["env"] = [item for item in root["env"] if item["key"] not in stale]
@@ -75,7 +75,8 @@ def main():
              DAMAIL_MICROSOFT_PIPES_ORIGIN=options.pipes_origin,
              DAMAIL_MICROSOFT_COMPONENT_ORIGIN="http://127.0.0.1:18192")
     if owned:
-        with_env(root, DAMAIL_STACKHUB_OWNED_AUTH="1")
+        with_env(root, DAMAIL_STACKHUB_OWNED_AUTH="1", DAMAIL_GMAIL_STACKHUB_ORIGIN=options.pipes_origin,
+                 DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190")
     else:
         with_env(root, DAMAIL_WORKOS_PIPES_ORIGIN=options.pipes_origin, DAMAIL_GMAIL_COMPONENT_ORIGIN="http://127.0.0.1:18190")
     for item in root["env"]:

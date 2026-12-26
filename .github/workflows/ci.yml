@@ -60,12 +60,13 @@ jobs:
           git -C "$source" apply "$PWD/microsoft-auth.patch"
           git -C "$source" apply "$PWD/generic-mail.patch"
           git -C "$source" apply "$PWD/owned-sign-in.patch"
+          git -C "$source" apply "$PWD/direct-gmail.patch"
           docker buildx build --platform "linux/$ARCH" --load --tag "$IMAGE" "$source"
       - name: Smoke test Codex device login and chat
         run: sh tests/codex-device.smoke.sh "$IMAGE"
       - name: Smoke test Gmail, Outlook and ChatGPT callbacks
         run: bash tests/chatgpt-plan.smoke.sh "$IMAGE"
-      - name: Test separate StackHub sign-in and Gmail Pipes refresh
+      - name: Test separate StackHub sign-in and Gmail refresh through the private mount
         run: |
           docker buildx build --target build --load --tag damail-ci:build "$RUNNER_TEMP/damail-source"
           docker run --rm --network host -w /src/server \

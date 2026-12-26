@@ -65,6 +65,7 @@ jobs:
           git -C "$source" apply "$PWD/microsoft-auth.patch"
           git -C "$source" apply "$PWD/generic-mail.patch"
           git -C "$source" apply "$PWD/owned-sign-in.patch"
+          git -C "$source" apply "$PWD/direct-gmail.patch"
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
@@ -245,6 +246,8 @@ jobs:
           curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/stack/local/health" | jq -e '.ok'
           curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/mail/microsoft/health" |
             jq -e '.ok == true and .provider == "microsoft-entra"'
+          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/mail/gmail-imap/health" |
+            jq -e '.ok == true and .provider == "gmail-google"'
           docker buildx imagetools inspect --raw "$AUTH_IMAGE" |
             jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           python3 prepare_shared_auth.py --image "$PINNED_IMAGE" --auth-image "$AUTH_IMAGE" --google-image "$GOOGLE_IMAGE" \
