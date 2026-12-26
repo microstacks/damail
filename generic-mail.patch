@@ -1,0 +1,186 @@
+diff --git a/server/src/services/google-broker.ts b/server/src/services/google-broker.ts
+--- a/server/src/services/google-broker.ts
++++ b/server/src/services/google-broker.ts
+@@ -66,6 +66,11 @@
+ 
+ const authHeaders = (target: string) => ({ Authorization: `Bearer ${installation(target)}` });
+ 
++export function googleBrokerOwner() {
++  if (!googlePipesTarget) throw new GoogleBrokerError();
++  return createHash('sha256').update(installation(googlePipesTarget)).digest('hex');
++}
++
+ export async function startGoogleBroker(accessProof?: string) {
+   const target = googleBrokerOrigin;
+   if (!target) throw new GoogleBrokerError();
+@@ -77,13 +82,15 @@
+     body: JSON.stringify({
+       client_id: clientId, challenge: createHash('sha256').update(verifier).digest('base64url'),
+       scopes: ['openid', 'email', 'profile', fullMail],
+-      ...(googlePipesTarget && { workos_access_token: accessProof, browser_handoff: true }),
++      ...(googlePipesTarget && { browser_handoff: true, ...(process.env.DAMAIL_GENERIC_MAIL === '1'
++        ? { proof: accessProof } : { workos_access_token: accessProof }) }),
+     }),
+   });
+   const result = parse(z.object({ id: opaque, authorization: z.url(), handoff: opaque.optional() }), body);
+   const auth = new URL(result.authorization);
+   const valid = googlePipesTarget
+-    ? Boolean(result.handoff) && auth.href === `${target}/handoff/${result.id}`
++    ? Boolean(result.handoff) && auth.href === `${process.env.DAMAIL_GENERIC_MAIL === '1'
++      ? `${pipesOrigin}/api/mail/gmail-imap` : target}/handoff/${result.id}`
+     : auth.origin === 'https://accounts.google.com' && auth.pathname === '/o/oauth2/v2/auth' &&
+       !auth.username && !auth.password && auth.searchParams.get('redirect_uri') === `${target}/oauth/google/callback`;
+   if (!valid) {
+diff --git a/server/src/services/microsoft-broker.ts b/server/src/services/microsoft-broker.ts
+--- a/server/src/services/microsoft-broker.ts
++++ b/server/src/services/microsoft-broker.ts
+@@ -16,7 +16,13 @@
+ }
+ export const microsoftBrokerOrigin = hosted && `${hosted}/api/microsoft/damail`;
+ const clientId = 'microstacks-microsoft-damail';
++const installation = () => createHmac('sha256', config.masterKey)
++  .update(`damail/microsoft-broker/v1/${microsoftBrokerOrigin}`).digest('base64url');
+ 
++export function microsoftBrokerOwner() {
++  return createHash('sha256').update(installation()).digest('hex');
++}
++
+ export class MicrosoftBrokerError extends Error {
+   constructor(readonly code = 'temporarily_unavailable') {
+     super(code === 'workos_sign_in_required'
+@@ -35,10 +41,9 @@
+ 
+ async function request(path: string, init: RequestInit = {}): Promise<unknown> {
+   if (!local || !microsoftBrokerOrigin) throw new MicrosoftBrokerError();
+-  const owner = createHmac('sha256', config.masterKey).update(`damail/microsoft-broker/v1/${microsoftBrokerOrigin}`).digest('base64url');
+   try {
+     const response = await fetch(local + '/microsoft' + path, {
+-      ...init, headers: { ...init.headers, Authorization: `Bearer ${owner}` },
++      ...init, headers: { ...init.headers, Authorization: `Bearer ${installation()}` },
+       redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000),
+     });
+     const body = await response.json();
+@@ -52,7 +57,8 @@
+ }
+ 
+ export async function startMicrosoftBroker(proof?: string) {
+-  if (!proof || !/^stack_microsoft_[A-Za-z0-9_-]{43}$/.test(proof)) {
++  const generic = process.env.DAMAIL_GENERIC_MAIL === '1';
++  if (!proof || !(generic ? /^stack_mail_[A-Za-z0-9_-]{43}$/ : /^stack_microsoft_[A-Za-z0-9_-]{43}$/).test(proof)) {
+     throw new MicrosoftBrokerError('workos_sign_in_required');
+   }
+   const verifier = randomBytes(32).toString('base64url');
+@@ -64,7 +70,8 @@
+     }),
+   });
+   const attempt = parse(z.object({ id: opaque, authorization: z.url(), handoff: opaque }), body);
+-  if (attempt.authorization !== `${microsoftBrokerOrigin}/handoff/${attempt.id}`) throw new MicrosoftBrokerError();
++  const target = generic ? `${hosted}/api/mail/microsoft` : microsoftBrokerOrigin;
++  if (attempt.authorization !== `${target}/handoff/${attempt.id}`) throw new MicrosoftBrokerError();
+   return { ...attempt, verifier };
+ }
+ 
+diff --git a/server/src/api/stackhub.ts b/server/src/api/stackhub.ts
+--- a/server/src/api/stackhub.ts
++++ b/server/src/api/stackhub.ts
+@@ -4,7 +4,8 @@
+ import { rememberWorkosMailProof } from '../auth/workos-mail-proof.js';
+ import { config } from '../config.js';
+ import { audit } from '../lib/audit.js';
+-import { microsoftBrokerOrigin } from '../services/microsoft-broker.js';
++import { microsoftBrokerOrigin, microsoftBrokerOwner } from '../services/microsoft-broker.js';
++import { googleBrokerOwner } from '../services/google-broker.js';
+ import { acceptGatewayOwner, readOwner } from './workos-device.js';
+ 
+ export const stackhubGatewayEnabled = process.env.DAMAIL_STACKHUB_AUTH === '1';
+@@ -63,11 +64,15 @@
+   .get('/google', (c) => proxyBrowser(c, '/google'))
+   .get('/microsoft', (c) => microsoftBrokerOrigin ? proxyBrowser(c, '/microsoft') : c.notFound());
+ 
+-async function sharedSession(c: Context, proof: boolean | 'microsoft' = false) {
++type MailProof = { profile: 'gmail-imap' | 'microsoft'; owner: string };
++async function sharedSession(c: Context, proof: boolean | 'microsoft' | MailProof = false) {
+   const cookie = gatewayCookies(c);
+   if (!cookie.includes('__Host-stackhub_session=')) return null;
+-  const response = await fetch(authOrigin + '/session' + (proof === 'microsoft' ? '?proof=microsoft' : proof ? '?proof=1' : ''), {
+-    headers: { Cookie: cookie, Authorization: 'Bearer ' + routerKey },
++  const mail = typeof proof === 'object' ? proof : undefined;
++  const query = mail ? '?proof=mail' : proof === 'microsoft' ? '?proof=microsoft' : proof ? '?proof=1' : '';
++  const response = await fetch(authOrigin + '/session' + query, {
++    headers: { Cookie: cookie, Authorization: 'Bearer ' + routerKey,
++      ...(mail && { 'X-StackHub-Mail-Profile': mail.profile, 'X-StackHub-Mail-Owner': mail.owner }) },
+     redirect: 'error', signal: AbortSignal.timeout(5000),
+   });
+   if (response.status === 401) return null;
+@@ -77,9 +82,13 @@
+   return verified;
+ }
+ 
+-export async function readMicrosoftProof(c: Context, userId: number) {
++export async function readMailboxProof(c: Context, userId: number, provider: 'google' | 'microsoft') {
+   if (!stackhubGatewayEnabled) return undefined;
+-  const verified = await sharedSession(c, 'microsoft');
++  const request = process.env.DAMAIL_GENERIC_MAIL === '1'
++    ? provider === 'microsoft' ? { profile: 'microsoft', owner: microsoftBrokerOwner() } as const
++      : { profile: 'gmail-imap', owner: googleBrokerOwner() } as const
++    : provider === 'microsoft' ? 'microsoft' : true;
++  const verified = await sharedSession(c, request);
+   const owner = await readOwner();
+   return verified && owner?.issuer === verified.issuer && owner.subject === verified.subject &&
+     owner.userId === userId ? verified.proof : undefined;
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -197,11 +197,13 @@
+   return attempt.result;
+ }
+ 
+-export async function beginBrokerLogin(userId: number, session: string | null, accountId?: number) {
++export async function beginBrokerLogin(userId: number, session: string | null, accountId?: number, proof?: string) {
+   const now = Date.now();
+   for (const [id, entry] of brokerLogins) if (entry.expires <= now) brokerLogins.delete(id);
+   if (brokerLogins.size >= 32) throw new ActionError(L('待完成的授权过多', 'Too many pending Gmail connections'), 429);
+-  const { id, verifier, authorization, handoff } = await startGoogleBroker(workosMailProof(session));
++  const { id, verifier, authorization, handoff } = await startGoogleBroker(
++    process.env.DAMAIL_GENERIC_MAIL === '1' ? proof : workosMailProof(session),
++  );
+   brokerLogins.set(id, { provider: 'google', userId, accountId, verifier, authorization, handoff, session, expires: now + 5 * 60_000 });
+   return { id, hasHandoff: Boolean(handoff) };
+ }
+diff --git a/server/src/api/oauth.ts b/server/src/api/oauth.ts
+--- a/server/src/api/oauth.ts
++++ b/server/src/api/oauth.ts
+@@ -6,7 +6,7 @@
+ import { GoogleBrokerError, googleBrokerOrigin, googlePipesTarget } from '../services/google-broker.js';
+ import { MicrosoftBrokerError, microsoftBrokerOrigin } from '../services/microsoft-broker.js';
+ import { config } from '../config.js';
+-import { readMicrosoftProof, stackhubGatewayEnabled } from './stackhub.js';
++import { readMailboxProof, stackhubGatewayEnabled } from './stackhub.js';
+ import { syncEngine } from '../sync/engine.js';
+ import { L } from '../i18n/index.js';
+ 
+@@ -40,7 +40,7 @@
+     if (!session) return c.json({ error: 'Sign in before connecting Outlook.' }, 401);
+     try {
+       const userId = c.var.auth.userId;
+-      const proof = await readMicrosoftProof(c, userId);
++      const proof = await readMailboxProof(c, userId, 'microsoft');
+       const accountId = Number(c.req.query('account')) || undefined;
+       return c.json({ launch: await beginMicrosoftLogin(userId, session, proof, accountId) });
+     } catch (err) {
+@@ -84,9 +84,14 @@
+   .post('/google/start', requireSession(), async (c) => {
+     c.header('Cache-Control', 'no-store');
+     if (!googlePipesTarget) return c.json({});
++    if (process.env.DAMAIL_GENERIC_MAIL === '1' && c.req.header('origin') !== config.publicUrl) {
++      return c.json({ error: 'Forbidden' }, 403);
++    }
+     try {
+       const accountId = Number(c.req.query('account')) || undefined;
+-      const attempt = await beginBrokerLogin(c.var.auth.userId, sessionBinding(c), accountId);
++      const userId = c.var.auth.userId;
++      const proof = process.env.DAMAIL_GENERIC_MAIL === '1' ? await readMailboxProof(c, userId, 'google') : undefined;
++      const attempt = await beginBrokerLogin(userId, sessionBinding(c), accountId, proof);
+       if (!attempt.hasHandoff) return c.json({ error: 'Gmail authorization is unavailable. Please try again.' }, 503);
+       return c.json({ launch: attempt.id });
+     } catch (err) {

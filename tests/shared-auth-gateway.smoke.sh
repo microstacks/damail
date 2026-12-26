@@ -29,6 +29,8 @@ fixture='
 		respond /google/token PRIVATE_ONLY
 		redir /microsoft /api/oauth/microsoft/authorize 303
 		respond /microsoft/token PRIVATE_ONLY
+		respond /oauth/result "GMAIL_COMPLETION:{http.request.uri.query}"
+		respond /api/oauth/microsoft/complete "OUTLOOK_COMPLETION:{http.request.uri.query}"
 		respond / DAMAIL
 	}
 }
@@ -73,6 +75,9 @@ $fixture" caddy:2 -ec '
 	check GET /microsoft owner=valid "Location: /api/oauth/microsoft/authorize"
 	check POST /microsoft/token owner=valid "HTTP/1.1 404 Not Found"
 	check GET /microsoft/attempts owner=valid "HTTP/1.1 404 Not Found"
+	check GET "/google/complete?attempt=fixture" owner=valid "GMAIL_COMPLETION:provider=google&broker_attempt=fixture&pipes_returned=1"
+	check GET "/microsoft/complete?attempt=fixture" owner=valid "OUTLOOK_COMPLETION:microsoft_attempt=fixture"
+	check GET "/microsoft/complete?attempt=fixture" "" "Location: /login"
 	check GET /api/stack/check owner=valid "HTTP/1.1 404 Not Found"
 ')
 trap 'docker rm -f "$cid" >/dev/null' EXIT

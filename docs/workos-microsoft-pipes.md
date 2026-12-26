@@ -1,70 +1,30 @@
 # Connect Outlook through StackHub
 
-DaMail's HTTPS stack mounts `/microsoft` beside `/google`. Outlook uses
-delegated Microsoft Graph access. Gmail still uses its existing integration,
-and previously linked Outlook accounts keep their original credentials until
-you explicitly reauthorize them.
-
-## WorkOS and Microsoft Entra (one-time setup)
-
-1. In the same environment used for DaMail's Gmail connection, open
-   **Pipes → Connect provider → Microsoft**. Choose the generic provider
-   with slug `microsoft`, not Microsoft Outlook or an AuthKit sign-in method.
-2. Configure delegated Microsoft Graph scopes `User.Read`, `Mail.ReadWrite`,
-   and `Mail.Send`, with `offline_access` for refresh. The broker accepts
-   `openid`, `profile`, and `email` if the provider also requests them.
-   Do not add Calendar or Contacts scopes. Check the scope list in WorkOS
-   before connecting a mailbox; a login-only provider configuration is not enough.
-3. If WorkOS requires custom credentials for the scopes you need, use them
-   on this built-in provider; do not create a custom provider. In Entra,
-   configure a **Web** app with the **provider redirect URI shown by WorkOS**,
-   and add the three delegated Graph permissions. To support both personal
-   and work accounts, select the corresponding multitenant and personal
-   account type. Store the client secret in WorkOS only.
-
-StackHub passes `https://stackhub-oauth.onrender.com/api/microsoft/callback`
-as the Pipes **return destination**. This is different from the WorkOS
-provider redirect URI registered in Entra. Do not register
-`damail.microstacks.local` in Entra or AuthKit for this flow. Do not use a
-provider configuration that adds calendar or other permissions; the broker
-checks the granted scopes.
-
-Set this environment variable on the StackHub OAuth backend (as one line):
+DaMail and Inbox use the same Microsoft Pipes profile and the same hosted
+WorkOS callback for Gmail and Outlook:
 
 ```text
-STACKHUB_MICROSOFT_APPS={"damail":{"origin":"https://damail.microstacks.local","provider":"microsoft","returnPath":"/api/oauth/microsoft/complete","scopes":["Mail.ReadWrite","Mail.Send","User.Read"]}}
+https://stackhub-oauth.onrender.com/api/gmail/callback
 ```
 
-Deploy StackHub with the Microsoft migration on the OAuth branch. Keep
-`STACK_SIGN_IN_HANDOFF_ENABLED=true`, the existing WorkOS API key, and all
-Gmail variables unchanged. Then verify that the broker routes are enabled:
+Keep the existing StackHub sign-in and Entra provider redirects unchanged.
+No per-app Render setting, local redirect registration, or client secret in
+DaMail is required.
 
-```sh
-curl -fsS https://stackhub-oauth.onrender.com/api/microsoft/damail/health
-```
+Configure the generic Microsoft provider in the existing WorkOS environment.
+The Entra app needs delegated Microsoft Graph `User.Read`, `Mail.ReadWrite`,
+and `Mail.Send`. Include `offline_access` in WorkOS. To use the same provider
+for Inbox, also grant `MailboxSettings.ReadWrite` in Entra and WorkOS.
 
-This checks that the broker is configured, not that Microsoft consent has
-been granted. The DaMail publish workflow verifies broker health before it
-pins the app and Auth images.
+Deploy the StackHub OAuth backend with its existing WorkOS key and
+StackHub sign-in enabled. The shared readiness routes are
+`/api/mail/microsoft/health` and `/api/mail/gmail-imap/health` on StackHub.
+The optional `STACKHUB_MICROSOFT_APPS` setting is only for old consent flows
+and can be removed after the stacks are upgraded. Previously linked mailboxes
+keep their refresh grants.
 
-## Test on a Mac
-
-After the publish workflow pins the images, keep the existing volumes:
-
-```sh
-stack kill -r damail.microstacks.local
-stack deploy github.com/microstacks/damail damail.microstacks.local
-```
-
-Use the installer's local TLS certificate. Open
-<https://damail.microstacks.local/login>, sign out and back in if already
-authenticated, then choose **Settings → Mail accounts → Add account → OAuth2
-→ Microsoft**. Complete consent and verify Outlook messages sync.
-Send a test message to yourself to verify `Mail.Send`. To test refresh
-without reconnecting, leave the account connected until the access token
-expires, then run a sync again. Existing Gmail accounts should continue
-syncing without reauthorization.
-
-References: [WorkOS provider catalog](https://workos.com/docs/pipes/providers),
-[Microsoft authorization code flow](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-auth-code-flow),
-and [Graph delegated permissions](https://learn.microsoft.com/graph/permissions-reference).
+Deploy the CI-pinned DaMail image and keep the existing named volumes.
+Sign in, open **Mail accounts → Add account → OAuth2 → Outlook**, and complete
+Microsoft consent. The return goes through `/microsoft/complete` on DaMail's
+origin. To check refresh, re-open the mailbox after its first access token
+expires. Gmail uses the analogous `/google/complete` route.

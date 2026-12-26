@@ -46,14 +46,17 @@ class SharedAuth(unittest.TestCase):
             google = load(stack / "google-auth/.block")
             self.assertEqual(google["endpoints"][0]["virtual"], 18190)
             self.assertIn({"key": "GOOGLE_AUTHORIZATION_PRODUCT", "value": "damail"}, google["env"])
+            self.assertIn({"key": "GOOGLE_AUTHORIZATION_PROFILE", "value": "gmail-imap"}, google["env"])
             microsoft = load(stack / "microsoft/.block")
             self.assertEqual(microsoft["type"], "service")
             self.assertEqual(microsoft["endpoints"][0]["virtual"], 18192)
             microsoft_env = {value["key"]: value["value"] for value in microsoft["env"]}
-            self.assertEqual(microsoft_env["MICROSOFT_AUTHORIZATION_APP"], "damail")
+            self.assertNotIn("MICROSOFT_AUTHORIZATION_APP", microsoft_env)
+            self.assertIn(b"/api/mail/microsoft/", base64.b64decode(microsoft_env["MICROSOFT_AUTHORIZATION_CADDYFILE"]))
             self.assertEqual(microsoft_env["MICROSOFT_AUTHORIZATION_START_PATH"], "/api/oauth/microsoft/authorize")
             app_env = {value["key"]: value["value"] for value in load(stack / ".block")["env"]}
             self.assertIn("127.0.0.1:18192", app_env["com.microstacks.require.endpoint"].split(","))
+            self.assertEqual(app_env["DAMAIL_GENERIC_MAIL"], "1")
 
     def test_pinned_gateway_uses_installer_tls(self):
         env = {item["key"]: item["value"] for item in load(ROOT / ".stack")["env"]}

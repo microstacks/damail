@@ -16,6 +16,14 @@ https://damail.microstacks.local {
 		method GET HEAD
 		path /login /_stack/auth/start
 	}
+	@google_complete {
+		method GET
+		path /google/complete
+	}
+	@microsoft_complete {
+		method GET
+		path /microsoft/complete
+	}
 	route {
 		handle @sign_in {
 			reverse_proxy 127.0.0.1:80
@@ -34,12 +42,6 @@ https://damail.microstacks.local {
 		handle /api/stack/* {
 			respond 404
 		}
-		handle /google/* {
-			respond 404
-		}
-		handle /microsoft/* {
-			respond 404
-		}
 		handle /healthz {
 			reverse_proxy 127.0.0.1:80
 		}
@@ -48,6 +50,20 @@ https://damail.microstacks.local {
 		}
 		forward_auth 127.0.0.1:80 {
 			uri /api/stack/check
+		}
+		handle @google_complete {
+			rewrite * /oauth/result?provider=google&broker_attempt={http.request.uri.query.attempt}&pipes_returned=1
+			reverse_proxy 127.0.0.1:80
+		}
+		handle @microsoft_complete {
+			rewrite * /api/oauth/microsoft/complete?microsoft_attempt={http.request.uri.query.attempt}
+			reverse_proxy 127.0.0.1:80
+		}
+		handle /google/* {
+			respond 404
+		}
+		handle /microsoft/* {
+			respond 404
 		}
 		handle /google {
 			reverse_proxy 127.0.0.1:80

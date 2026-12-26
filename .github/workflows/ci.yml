@@ -58,6 +58,7 @@ jobs:
           done
           git -C "$source" apply "$PWD/shared-auth.patch"
           git -C "$source" apply "$PWD/microsoft-auth.patch"
+          git -C "$source" apply "$PWD/generic-mail.patch"
           docker buildx build --platform "linux/$ARCH" --load --tag "$IMAGE" "$source"
       - name: Smoke test Codex device login and chat
         run: sh tests/codex-device.smoke.sh "$IMAGE"

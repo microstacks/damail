@@ -3,7 +3,7 @@ name: Publish DaMail image
 on:
   push:
     branches: [main, workos-pipes, shared-auth]
-    paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, 'credentials/**', 'microsoft/**']
+    paths: [.github/workflows/publish.yml, '*.patch', prepare_shared_auth.py, shared-auth.Caddyfile, microsoft.mount.json, 'credentials/**', 'microsoft/**']
   workflow_dispatch:
     inputs:
       pin_stack:
@@ -25,8 +25,8 @@ concurrency:
 env:
   IMAGE: microstacks/damail
   UPSTREAM_REV: cb7f52ccac44c764f9f204dae8f5799203f9e4c9
-  AUTH_REV: dbe37309f5b50e649f5d38d87b1cadc96b0802f3
-  GOOGLE_REV: 7ae3d24ea15102d83b6e13ec75b870da29b66926
+  AUTH_REV: b9a8126c9e8ccc9132479f82b8123bbc9ae74e9e
+  GOOGLE_REV: 95e3a8007f74457a97083198fcb31a596f07bb55
 
 jobs:
   build:
@@ -63,6 +63,7 @@ jobs:
           done
           git -C "$source" apply "$PWD/shared-auth.patch"
           git -C "$source" apply "$PWD/microsoft-auth.patch"
+          git -C "$source" apply "$PWD/generic-mail.patch"
           docker buildx create --driver docker-container --use
           docker buildx build --platform "linux/$ARCH" --push \
             --label "org.opencontainers.image.revision=$UPSTREAM_REV" \
@@ -203,7 +204,7 @@ jobs:
       - name: Verify both Google mounts
         run: |
           sh tests/smoke.sh
-          sh tests/smoke.sh damail
+          sh tests/smoke.sh damail gmail-imap
       - name: Publish and verify the Google component
         id: image
         env:
@@ -240,12 +241,12 @@ jobs:
         run: |
           origin=${PIPES_ORIGIN%/}
           [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+$ ]]
-          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/damail/gmail/health" |
-            jq -e '.ok == true and .provider == "workos-pipes" and .https_handoff == true'
           curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/auth/workos/local/health" |
             jq -e '.ok == true and .damail == true'
-          curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/microsoft/damail/health" |
-            jq -e '.ok == true and .provider == "workos-pipes" and .https_handoff == true'
+          for profile in gmail-imap microsoft; do
+            curl -fsS --proto '=https' --retry 2 --max-time 30 "$origin/api/mail/$profile/health" |
+              jq -e --arg profile "$profile" '.ok == true and .https_handoff == true and .profile == $profile'
+          done
           docker buildx imagetools inspect --raw "$AUTH_IMAGE" |
             jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           python3 prepare_shared_auth.py --image "$PINNED_IMAGE" --auth-image "$AUTH_IMAGE" --google-image "$GOOGLE_IMAGE" \
